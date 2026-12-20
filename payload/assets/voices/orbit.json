@@ -1,0 +1,8 @@
+{
+  "id": "orbit",
+  "name": "Orbit",
+  "description": "Steady and deep with a lower pitch. Clear for critical alerts.",
+  "rate": 0,
+  "pitch": "-15%",
+  "prefer": "David"
+}

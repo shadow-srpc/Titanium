@@ -1,0 +1,10 @@
+{
+  "id": "beacon",
+  "name": "Beacon",
+  "description": "Two bright middle tones. The default for low battery and notices.",
+  "tones": [
+    {"freq": 660, "ms": 200, "amp": 0.30, "gap": 150},
+    {"freq": 660, "ms": 200, "amp": 0.30, "gap": 150},
+    {"freq": 880, "ms": 260, "amp": 0.32, "gap": 650}
+  ]
+}

@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The default PowerGuard blue look, matching Theme::Blue on the PC app. -->
+<resources>
+    <color name="guard_bg">#0D1826</color>
+    <!-- The plate behind the launcher icon. -->
+    <color name="ic_launcher_background">#0D1826</color>
+    <color name="guard_card">#162232</color>
+    <color name="guard_card_low">#1E2E44</color>
+    <color name="guard_chart">#101E32</color>
+    <color name="guard_card_line">#2A4160</color>
+    <color name="guard_line">#31506E</color>
+    <color name="guard_text">#FFFFFF</color>
+    <color name="guard_muted">#A9BCD0</color>
+    <color name="guard_accent">#60CDFF</color>
+    <color name="guard_ok">#4ADE80</color>
+    <color name="guard_warn">#FBBF24</color>
+    <color name="guard_danger">#F87171</color>
+
+    <color name="guard_accent_soft">#2E60CDFF</color>
+    <color name="guard_ok_soft">#2E4ADE80</color>
+    <color name="guard_warn_soft">#2EFBBF24</color>
+    <color name="guard_danger_soft">#2EF87171</color>
+    <color name="guard_on_primary">#000000</color>
+
+    <color name="guard_alarm_critical">#C81010</color>
+    <color name="guard_alarm_warning">#A95C06</color>
+    <color name="guard_alarm_full">#117F3A</color>
+
+    <!-- Old names kept, so an older layout cannot break. -->
+    <color name="guard_blue">#60CDFF</color>
+    <color name="guard_green">#117F3A</color>
+    <color name="guard_amber">#A95C06</color>
+    <color name="guard_red">#C81010</color>
+    <color name="guard_ink">#0D1826</color>
+    <color name="guard_paper">#FFFFFF</color>
+</resources>

@@ -1,0 +1,12 @@
+{
+  "id": "siren",
+  "name": "Siren",
+  "description": "Alternating high and low tones. The default for the critical alarm.",
+  "tones": [
+    {"freq": 880, "ms": 190, "amp": 0.36, "gap": 70},
+    {"freq": 660, "ms": 190, "amp": 0.36, "gap": 70},
+    {"freq": 880, "ms": 190, "amp": 0.36, "gap": 70},
+    {"freq": 660, "ms": 190, "amp": 0.36, "gap": 70},
+    {"freq": 880, "ms": 240, "amp": 0.38, "gap": 600}
+  ]
+}

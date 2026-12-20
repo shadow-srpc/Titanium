@@ -1,0 +1,8 @@
+{
+  "id": "lyric",
+  "name": "Lyric",
+  "description": "Light and lifted, with a gentle pace and higher pitch.",
+  "rate": -1,
+  "pitch": "+11%",
+  "prefer": "Eva"
+}

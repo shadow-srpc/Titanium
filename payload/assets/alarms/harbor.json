@@ -1,0 +1,10 @@
+{
+  "id": "harbor",
+  "name": "Harbor",
+  "description": "A calm rising three-note chord. The default for fully charged.",
+  "tones": [
+    {"freq": 523, "ms": 240, "amp": 0.24, "gap": 50},
+    {"freq": 659, "ms": 240, "amp": 0.24, "gap": 50},
+    {"freq": 784, "ms": 300, "amp": 0.26, "gap": 1200}
+  ]
+}

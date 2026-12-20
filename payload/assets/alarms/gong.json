@@ -1,0 +1,9 @@
+{
+  "id": "gong",
+  "name": "Gong",
+  "description": "One deep long gong for a calm alarm.",
+  "tones": [
+    {"freq": 196, "ms": 650, "amp": 0.36, "gap": 120},
+    {"freq": 294, "ms": 500, "amp": 0.22, "gap": 1200}
+  ]
+}

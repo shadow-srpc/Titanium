@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>PowerGuard</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body class="alert-page">
+    <main class="alert-card">
+      <header class="alert-top">
+        <img src="icons/icon48.png" alt="" width="36" height="36" />
+        <div>
+          <p id="alert-kind" class="hint"></p>
+          <h1 id="alert-title">PowerGuard</h1>
+        </div>
+      </header>
+      <p id="alert-message" class="alert-message"></p>
+      <div class="alert-actions">
+        <button id="alert-open" class="primary" type="button">Open PowerGuard</button>
+        <button id="alert-dismiss" class="chip" type="button">Dismiss</button>
+      </div>
+      <p id="alert-note" class="hint"></p>
+    </main>
+    <script src="alert.js"></script>
+  </body>
+</html>

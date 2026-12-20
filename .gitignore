@@ -1,0 +1,44 @@
+# Rust build output
+/target/
+**/*.rs.bk
+
+# Build artefacts that may land outside target/
+/dist/
+*.pdb
+*.exe
+*.dll
+
+*.lib
+*.exp
+*.ilk
+*.log
+*.ps1
+
+# Freebuff local files
+.freebuff/
+.cloud-attachments/
+
+# OS / editor junk
+.DS_Store
+Thumbs.db
+desktop.ini
+.idea/
+.vscode/
+*.swp
+
+# Local secrets / environment. Run check-repo.ps1 before every commit.
+# If it reports anything, DO NOT COMMIT.
+.env
+.env.local
+command_keys*.txt
+report_private_key*.txt
+update_token.txt
+
+tmp_*
+tmp*
+
+orange-check/*
+ai-read-this.txt
+
+*.ps1
+check-repo.ps1 #DO NOT REMOVE

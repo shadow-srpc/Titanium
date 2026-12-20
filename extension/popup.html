@@ -1,0 +1,446 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>PowerGuard</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <main class="app">
+      <header class="top">
+        <div class="brand">
+          <span class="mark" aria-hidden="true">
+            <img src="icons/icon48.png" alt="" width="26" height="26" />
+          </span>
+          <div class="brand-text">
+            <h1>PowerGuard</h1>
+            <div class="brand-sub">
+              <span>Battery dashboard</span>
+              <span id="version" class="pill accent"></span>
+            </div>
+          </div>
+        </div>
+        <div class="top-right">
+          <span id="pill" class="pill">reading</span>
+          <button id="reload" class="icon-button" type="button" title="Reload data" aria-label="Reload data">
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M20 12a8 8 0 1 1-2.6-5.9M20 4v5h-5" />
+            </svg>
+          </button>
+        </div>
+      </header>
+
+      <nav class="tabs" role="tablist">
+        <button class="tab active" type="button" role="tab" data-tab="status"><span>Status</span></button>
+        <button class="tab" type="button" role="tab" data-tab="analytics"><span>Analytics</span></button>
+        <button class="tab" type="button" role="tab" data-tab="settings"><span>Settings</span></button>
+        <button class="tab" type="button" role="tab" data-tab="logs"><span>Logs</span></button>
+      </nav>
+
+      <!-- ───────────── status ───────────── -->
+      <div class="panel" id="panel-status">
+        <section class="card hero">
+          <div class="hero-row">
+            <div class="gauge">
+              <svg viewBox="0 0 120 120" aria-hidden="true">
+                <circle class="gauge-track" cx="60" cy="60" r="52" />
+                <circle id="gauge-arc" class="gauge-arc" cx="60" cy="60" r="52" />
+              </svg>
+              <div class="gauge-label">
+                <strong id="percent">--</strong><span>%</span>
+              </div>
+            </div>
+            <div class="hero-info">
+              <p id="state" class="state">Reading the data files</p>
+              <p id="levels" class="levels"></p>
+              <p id="source" class="source"></p>
+            </div>
+          </div>
+
+          <div class="facts">
+            <div class="fact">
+              <span>Time left</span>
+              <strong id="fact-time">--</strong>
+            </div>
+            <div class="fact">
+              <span>Drain</span>
+              <strong id="fact-drain">--</strong>
+            </div>
+            <div class="fact">
+              <span>Source</span>
+              <strong id="fact-source">--</strong>
+            </div>
+          </div>
+
+          <div class="spark">
+            <div class="spark-head">
+              <span>Last 24 hours</span>
+              <span id="spark-range" class="hint"></span>
+            </div>
+            <div id="spark-chart" class="spark-chart"></div>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="card-head">
+            <h2>Next events</h2>
+            <span id="event-count" class="hint"></span>
+          </div>
+          <ul id="events" class="list"></ul>
+        </section>
+
+        <section class="card">
+          <div class="card-head">
+            <h2>Recent</h2>
+            <span class="hint">from events.json</span>
+          </div>
+          <ul id="recent" class="list"></ul>
+        </section>
+
+        <section class="card">
+          <div class="card-head">
+            <h2>When PowerGuard is closed</h2>
+            <span class="hint">in this browser</span>
+          </div>
+          <div class="row">
+            <label class="row-label" for="remind_closed">Remind me to open it</label>
+            <input type="checkbox" id="remind_closed" class="switch" />
+          </div>
+          <div class="row sub">
+            <span class="row-label small">Every</span>
+            <input
+              id="remind_every"
+              class="select number"
+              type="number"
+              min="1"
+              max="100"
+              step="1"
+              inputmode="numeric"
+              aria-label="Minutes between reminders"
+            />
+            <span class="row-label small">min</span>
+          </div>
+          <p id="remind_note" class="note"></p>
+        </section>
+
+        <section class="card">
+          <div class="card-head">
+            <h2>Browser alerts</h2>
+            <span class="hint">on screen</span>
+          </div>
+          <div class="row">
+            <span class="row-label">Low battery and events</span>
+            <button id="alerts_toggle" class="chip" type="button" aria-pressed="true">Turn off</button>
+          </div>
+          <div class="row">
+            <label class="row-label" for="popup_alerts">Show a window and beep</label>
+            <input type="checkbox" id="popup_alerts" class="switch" />
+          </div>
+          <p id="popup_note" class="note"></p>
+        </section>
+      </div>
+
+      <!-- ───────────── analytics ───────────── -->
+      <div class="panel" id="panel-analytics" hidden>
+        <section class="card">
+          <div class="card-head">
+            <h2>Battery over time</h2>
+            <span id="chart-range" class="hint"></span>
+          </div>
+          <div class="range">
+            <button class="chip active" type="button" data-range="day">24 hours</button>
+            <button class="chip" type="button" data-range="week">7 days</button>
+            <button class="chip" type="button" data-range="all">All time</button>
+          </div>
+          <div id="chart" class="chart-large"></div>
+          <div id="stats" class="stat-grid"></div>
+          <p id="chart-note" class="note"></p>
+        </section>
+
+        <section class="card">
+          <div class="card-head">
+            <h2>App use</h2>
+            <span id="usage-hint" class="hint"></span>
+          </div>
+          <p class="row-label small">Today</p>
+          <div id="usage-today" class="usage"></div>
+          <p class="row-label small section-gap">Last 7 days</p>
+          <div id="usage-week" class="usage"></div>
+          <p class="row-label small section-gap">All time</p>
+          <div id="usage-all" class="usage"></div>
+          <p id="usage-note" class="note"></p>
+        </section>
+      </div>
+
+      <!-- ───────────── settings ───────────── -->
+      <div class="panel" id="panel-settings" hidden>
+        <section class="card">
+          <div class="card-head">
+            <h2>Profile</h2>
+            <span id="write-hint" class="hint"></span>
+          </div>
+          <div class="row">
+            <label class="row-label" for="profile">Using</label>
+            <select id="profile" class="select"></select>
+          </div>
+          <p id="profile-note" class="note"></p>
+        </section>
+
+        <section class="card">
+          <div class="card-head"><h2>Appearance</h2></div>
+          <div class="row">
+            <label class="row-label" for="glass_mode">Glass</label>
+            <select id="glass_mode" class="select">
+              <option value="off">Off</option>
+              <option value="acrylic">Acrylic</option>
+              <option value="hyper">Hyper Glass</option>
+            </select>
+          </div>
+          <p id="glass-note" class="note">Acrylic adds a soft frosted blue panel. Hyper Glass adds a clearer gloss and stronger blur. This setting belongs to the extension and also changes the alert window.</p>
+        </section>
+
+        <section class="card">
+          <div class="card-head"><h2>Alarm levels</h2></div>
+          <div class="row">
+            <span class="row-label">Low battery</span>
+            <div class="stepper">
+              <button type="button" data-level="warn" data-by="-1" aria-label="Lower the low battery level">−</button>
+              <span id="warn-value">--</span>
+              <button type="button" data-level="warn" data-by="1" aria-label="Raise the low battery level">+</button>
+            </div>
+            <input type="checkbox" class="switch" data-profile-key="warn_on" aria-label="Warn at the low level" />
+          </div>
+          <div class="row">
+            <span class="row-label">Critical</span>
+            <div class="stepper">
+              <button type="button" data-level="crit" data-by="-1" aria-label="Lower the critical level">−</button>
+              <span id="crit-value">--</span>
+              <button type="button" data-level="crit" data-by="1" aria-label="Raise the critical level">+</button>
+            </div>
+            <input type="checkbox" class="switch" data-profile-key="crit_on" aria-label="Sound the critical alarm" />
+          </div>
+          <div class="row">
+            <span class="row-label">Fully charged</span>
+            <div class="stepper">
+              <button type="button" data-level="full" data-by="-1" aria-label="Lower the full level">−</button>
+              <span id="full-value">--</span>
+              <button type="button" data-level="full" data-by="1" aria-label="Raise the full level">+</button>
+            </div>
+            <input type="checkbox" class="switch" data-profile-key="full_on" aria-label="Announce a full battery" />
+          </div>
+          <p class="note">The critical level stays below the low level.</p>
+        </section>
+
+        <section class="card">
+          <div class="card-head"><h2>Quiet hours and sounds</h2></div>
+          <div class="row">
+            <label class="row-label" for="quiet_on">Quiet hours</label>
+            <input type="checkbox" id="quiet_on" class="switch" data-key="quiet_on" />
+          </div>
+          <div class="row sub" id="quiet-times">
+            <span class="row-label small">From</span>
+            <select id="quiet_start" class="select" data-key="quiet_start"></select>
+            <span class="row-label small">to</span>
+            <select id="quiet_end" class="select" data-key="quiet_end"></select>
+          </div>
+          <div class="row">
+            <label class="row-label" for="plug_sound_on">Sound when plugged in</label>
+            <input type="checkbox" id="plug_sound_on" class="switch" data-key="plug_sound_on" />
+          </div>
+          <div class="row">
+            <label class="row-label" for="unplug_sound_on">Sound when unplugged</label>
+            <input type="checkbox" id="unplug_sound_on" class="switch" data-key="unplug_sound_on" />
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="card-head"><h2>Warnings</h2></div>
+          <div class="row">
+            <label class="row-label" for="notcharging_on">Plugged in, not charging</label>
+            <input type="checkbox" id="notcharging_on" class="switch" data-key="notcharging_on" />
+          </div>
+          <div class="row sub">
+            <span class="row-label small">After</span>
+            <input class="select number" type="number" min="2" max="120" step="1" data-num="notcharging_minutes" aria-label="Minutes before the not charging warning" />
+            <span class="row-label small">min</span>
+          </div>
+          <div class="row">
+            <label class="row-label" for="fastdrain_on">Fast drain warning</label>
+            <input type="checkbox" id="fastdrain_on" class="switch" data-key="fastdrain_on" />
+          </div>
+          <div class="row sub">
+            <span class="row-label small">Warn above</span>
+            <input class="select number" type="number" min="1.1" max="4" step="0.1" data-num="fastdrain_mult" aria-label="Times the usual drain" />
+            <span class="row-label small">× usual</span>
+          </div>
+          <div class="row">
+            <label class="row-label" for="powerplan_on">Power saver plan</label>
+            <input type="checkbox" id="powerplan_on" class="switch" data-key="powerplan_on" />
+          </div>
+          <div class="row sub">
+            <span class="row-label small">At or below</span>
+            <input class="select number" type="number" min="1" max="90" step="1" data-num="powerplan_level" aria-label="Power saver level" />
+            <span class="row-label small">%</span>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="card-head"><h2>App limits</h2></div>
+          <div class="row">
+            <label class="row-label" for="app_guard_on">Lock or limit apps</label>
+            <input type="checkbox" id="app_guard_on" class="switch" data-key="app_guard_on" />
+          </div>
+          <div class="row">
+            <label class="row-label" for="app_usage_on">Track app use</label>
+            <input type="checkbox" id="app_usage_on" class="switch" data-key="app_usage_on" />
+          </div>
+          <p class="note">Choose the apps themselves in PowerGuard, Settings, Extras.</p>
+        </section>
+
+        <section class="card">
+          <div class="card-head"><h2>Updates</h2></div>
+          <div class="row">
+            <label class="row-label" for="update_check_on">Check for updates</label>
+            <input type="checkbox" id="update_check_on" class="switch" data-key="update_check_on" />
+          </div>
+          <div class="row">
+            <label class="row-label" for="update_auto_apply">Install automatically</label>
+            <input type="checkbox" id="update_auto_apply" class="switch" data-key="update_auto_apply" />
+          </div>
+          <div class="row">
+            <label class="row-label" for="update_notify">Short notice</label>
+            <input type="checkbox" id="update_notify" class="switch" data-key="update_notify" />
+          </div>
+          <div class="row">
+            <label class="row-label" for="update_alarm">Update alarm</label>
+            <input type="checkbox" id="update_alarm" class="switch" data-key="update_alarm" />
+          </div>
+          <div class="row">
+            <label class="row-label" for="silent_fix_updates">Quiet fix installs</label>
+            <input type="checkbox" id="silent_fix_updates" class="switch" data-key="silent_fix_updates" />
+          </div>
+          <div id="silent-fix-extra" hidden>
+            <div class="row sub">
+              <label class="row-label small" for="silent_fix_bugs">Install bug fixes quietly</label>
+              <input type="checkbox" id="silent_fix_bugs" class="switch" data-key="silent_fix_bugs" />
+            </div>
+            <div class="row sub">
+              <label class="row-label small" for="silent_fix_betas">Install beta fixes quietly</label>
+              <input type="checkbox" id="silent_fix_betas" class="switch" data-key="silent_fix_betas" />
+            </div>
+          </div>
+          <div class="row sub">
+            <span class="row-label small">Check every</span>
+            <input class="select number" type="number" min="30" max="1440" step="5" data-num="update_every_minutes" aria-label="Minutes between update checks" />
+            <span class="row-label small">min</span>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="card-head"><h2>Alert look</h2></div>
+          <div class="row sub">
+            <span class="row-label small">Popup size</span>
+            <input class="select number" type="number" min="0.6" max="2" step="0.05" data-num="popup_scale" aria-label="Popup size" />
+          </div>
+          <div class="row sub">
+            <span class="row-label small">Edge gap</span>
+            <input class="select number" type="number" min="0" max="120" step="2" data-num="popup_margin" aria-label="Distance from the screen edge" />
+            <span class="row-label small">px</span>
+          </div>
+          <div class="row sub">
+            <span class="row-label small">Text size</span>
+            <input class="select number" type="number" min="0.6" max="2" step="0.05" data-num="text_scale" aria-label="Alert text size" />
+          </div>
+          <div class="row sub">
+            <span class="row-label small">Auto-close</span>
+            <input class="select number" type="number" min="0" max="600" step="5" data-num="popup_auto_close" aria-label="Seconds before a notice closes" />
+            <span class="row-label small">s</span>
+          </div>
+          <div class="row">
+            <label class="row-label" for="pulse">Pulse the background</label>
+            <input type="checkbox" id="pulse" class="switch" data-key="pulse" />
+          </div>
+          <div class="row">
+            <label class="row-label" for="show_bar">Battery bar</label>
+            <input type="checkbox" id="show_bar" class="switch" data-key="show_bar" />
+          </div>
+          <div class="row">
+            <label class="row-label" for="show_percent">Show percentage</label>
+            <input type="checkbox" id="show_percent" class="switch" data-key="show_percent" />
+          </div>
+          <div class="row">
+            <label class="row-label" for="show_time_left">Show time left</label>
+            <input type="checkbox" id="show_time_left" class="switch" data-key="show_time_left" />
+          </div>
+          <div class="row">
+            <label class="row-label" for="show_clock">Show the clock</label>
+            <input type="checkbox" id="show_clock" class="switch" data-key="show_clock" />
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="card-head"><h2>Window and system</h2></div>
+          <div class="row">
+            <label class="row-label" for="home_on_open">Open on the home page</label>
+            <input type="checkbox" id="home_on_open" class="switch" data-key="home_on_open" />
+          </div>
+          <div class="row">
+            <label class="row-label" for="run_in_background">Keep running in the tray</label>
+            <input type="checkbox" id="run_in_background" class="switch" data-key="run_in_background" />
+          </div>
+          <div class="row">
+            <label class="row-label" for="start_with_windows">Start with Windows</label>
+            <input type="checkbox" id="start_with_windows" class="switch" data-key="start_with_windows" />
+          </div>
+          <div class="row">
+            <label class="row-label" for="start_hidden">Start hidden</label>
+            <input type="checkbox" id="start_hidden" class="switch" data-key="start_hidden" />
+          </div>
+          <div class="row">
+            <label class="row-label" for="low_perf">Performance mode</label>
+            <input type="checkbox" id="low_perf" class="switch" data-key="low_perf" />
+          </div>
+          <div class="row">
+            <label class="row-label" for="dyslexic_font">Dyslexia-friendly text</label>
+            <input type="checkbox" id="dyslexic_font" class="switch" data-appearance-key="dyslexic_font" />
+          </div>
+          <div class="row">
+            <label class="row-label" for="high_contrast">High contrast</label>
+            <input type="checkbox" id="high_contrast" class="switch" data-appearance-key="high_contrast" />
+          </div>
+        </section>
+
+        <p id="settings-note" class="note"></p>
+      </div>
+
+      <!-- ───────────── logs ───────────── -->
+      <div class="panel" id="panel-logs" hidden>
+        <section class="card">
+          <div class="card-head">
+            <h2>App log</h2>
+            <span id="log-name" class="hint"></span>
+          </div>
+          <div class="log-chips" id="log-chips">
+            <button class="chip active" type="button" data-log-filter="">All</button>
+            <button class="chip" type="button" data-log-filter="update">Updates</button>
+            <button class="chip" type="button" data-log-filter="battery">Battery</button>
+            <button class="chip" type="button" data-log-filter="fail">Problems</button>
+          </div>
+          <div class="log-tools">
+            <input id="log-filter" class="select" type="search" placeholder="Filter lines, for example update" />
+            <button id="log-copy" class="chip" type="button">Copy</button>
+          </div>
+          <pre id="log-lines" class="log-box"></pre>
+          <p id="log-note" class="note"></p>
+        </section>
+      </div>
+
+      <footer class="foot">
+        <button id="open-app" class="primary" type="button">Open PowerGuard</button>
+        <span id="footnote" class="hint">Reads the local data files</span>
+      </footer>
+    </main>
+    <script src="shared.js"></script>
+    <script src="popup.js"></script>
+  </body>
+</html>

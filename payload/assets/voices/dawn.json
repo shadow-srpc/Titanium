@@ -1,0 +1,8 @@
+{
+  "id": "dawn",
+  "name": "Dawn",
+  "description": "Fast and direct with a slightly lower voice. Good for notices.",
+  "rate": 2,
+  "pitch": "-7%",
+  "prefer": "Hazel"
+}

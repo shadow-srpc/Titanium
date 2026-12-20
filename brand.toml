@@ -1,0 +1,51 @@
+# PowerGuard branding — the one file to edit when the app is rebranded.
+#
+# build.rs reads this file and bakes every value into the exes, so changing the
+# name and rebuilding renames the install folder, the exe, the shortcuts, the
+# Settings > Apps entry, the logon task, the single-instance lock, the taskbar
+# identity, the window titles and the update checks together.
+#
+# After editing: `cargo build --release --bins`, then publish the release with
+# an update.json that renames the installed exe (see UPDATING.md).
+
+# Shown in windows, shortcuts, notifications and Settings > Apps.
+name = "Titanium Guard"
+
+# Company name in Settings > Apps. Optional; defaults to `name`.
+publisher = "Titanium"
+
+# GitHub repository the updater reads releases from, as owner/repo.
+repo = "shadow-srpc/Titanium"
+
+# Installed file name. Optional; defaults to "<name>.exe". The installer copies
+# the built powerguard.exe under this name, and updates rename it to match.
+exe = "TitaniumGuard.exe"
+
+# Base64 Ed25519 public key (32 bytes) for update signatures. When set, the
+# updater refuses an update.json that is not accompanied by a matching
+# update.json.sig, so a stolen GitHub account cannot change files either.
+# Leave empty to trust the release repository alone. UPDATING.md has the
+# openssl commands to create the key pair and sign a manifest.
+signing_key = ""
+
+# Base64 X25519 public key (32 bytes) that encrypts the technical details of
+# bug reports and suggestions. The matching private key stays in a local,
+# git-ignored report_private_key.txt file. Never commit it.
+report_key = "fzTKeohNTSw9XXBZ6Ud02S7SrZe/jIUq6Rd8m5DTC3c="
+
+# Brand names this app used to have, comma separated. On first start the new
+# name copies settings, history and events from those folders under %APPDATA%,
+# so a rebrand keeps the user's alarms. Leave empty for a fresh brand.
+previous_names = "PowerGuard"
+
+# Everything in the Titanium Apps suite shares one folder and one data folder.
+# Guard lives at the root; other apps live in a folder named after themselves.
+app_id  = "Titanium.Guard"
+task    = "TitaniumGuard"
+key     = "Titanium Guard"
+
+# Everything below is derived and only needs changing if the generated value
+# does not suit (spaces are stripped from the task and identity names).
+# app_id  = "PowerGuard.BatteryMonitor"
+# task    = "PowerGuardGuard"
+# key     = "PowerGuard"      # registry key under ...\Uninstall\

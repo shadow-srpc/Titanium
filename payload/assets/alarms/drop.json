@@ -1,0 +1,10 @@
+{
+  "id": "drop",
+  "name": "Drop",
+  "description": "A soft falling three-note tone. The default when the charger comes out.",
+  "tones": [
+    {"freq": 740, "ms": 150, "amp": 0.26, "gap": 60},
+    {"freq": 560, "ms": 170, "amp": 0.26, "gap": 60},
+    {"freq": 420, "ms": 300, "amp": 0.28, "gap": 500}
+  ]
+}

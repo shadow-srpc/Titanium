@@ -1,0 +1,11 @@
+{
+  "id": "rise",
+  "name": "Rise",
+  "description": "A warm rising four-note greeting. The default when the charger goes in.",
+  "tones": [
+    {"freq": 392, "ms": 130, "amp": 0.26, "gap": 40},
+    {"freq": 523, "ms": 130, "amp": 0.26, "gap": 40},
+    {"freq": 659, "ms": 130, "amp": 0.28, "gap": 40},
+    {"freq": 784, "ms": 260, "amp": 0.30, "gap": 500}
+  ]
+}

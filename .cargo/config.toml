@@ -1,0 +1,4 @@
+[target.x86_64-pc-windows-msvc]
+# Link the C runtime into the exe instead of requiring VCRUNTIME140.dll /
+# UCRT DLLs on the machine that runs it.
+rustflags = ["-C", "target-feature=+crt-static"]

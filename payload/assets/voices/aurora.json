@@ -1,0 +1,8 @@
+{
+  "id": "aurora",
+  "name": "Aurora",
+  "description": "Bright and clear, with a slightly quicker pace.",
+  "rate": 1,
+  "pitch": "+6%",
+  "prefer": "Zira"
+}

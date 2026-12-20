@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The bottom bar: one item per screen, with the chosen one in the accent
+     colour. The same bar is on every PowerGuard screen. -->
+<com.google.android.material.bottomnavigation.BottomNavigationView
+    xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:id="@+id/navBar"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:background="@color/guard_card"
+    android:elevation="0dp"
+    app:itemIconTint="@color/nav_item"
+    app:itemRippleColor="@color/guard_accent_soft"
+    app:itemTextColor="@color/nav_item"
+    app:labelVisibilityMode="labeled"
+    app:menu="@menu/bottom_nav" />

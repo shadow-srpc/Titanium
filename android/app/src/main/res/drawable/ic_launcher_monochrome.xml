@@ -1,0 +1,16 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Themed icons take one colour, so every part is white here. -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M25,24 L54,38 L83,24 L83,33 L54,47 L25,33 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M25,44 L54,58 L83,44 L83,53 L54,67 L25,53 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M25,64 L54,78 L83,64 L83,73 L54,87 L25,73 Z" />
+</vector>

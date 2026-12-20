@@ -1,0 +1,8 @@
+{
+  "id": "sage",
+  "name": "Sage",
+  "description": "Calm and steady, with a slower pace.",
+  "rate": -1,
+  "pitch": "-6%",
+  "prefer": "Hazel"
+}

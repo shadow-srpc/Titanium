@@ -1,0 +1,10 @@
+{
+  "id": "pulse",
+  "name": "Pulse",
+  "description": "Three steady low pulses for a firm but quiet alarm.",
+  "tones": [
+    {"freq": 440, "ms": 280, "amp": 0.32, "gap": 200},
+    {"freq": 440, "ms": 280, "amp": 0.32, "gap": 200},
+    {"freq": 440, "ms": 320, "amp": 0.34, "gap": 800}
+  ]
+}

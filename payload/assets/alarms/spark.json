@@ -1,0 +1,9 @@
+{
+  "id": "spark",
+  "name": "Spark",
+  "description": "A short light two-note ping. The default for reminders.",
+  "tones": [
+    {"freq": 988, "ms": 120, "amp": 0.26, "gap": 80},
+    {"freq": 1175, "ms": 220, "amp": 0.28, "gap": 900}
+  ]
+}

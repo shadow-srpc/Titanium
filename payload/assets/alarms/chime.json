@@ -1,0 +1,10 @@
+{
+  "id": "chime",
+  "name": "Chime",
+  "description": "A bright three-note bell for alerts you want to hear clearly.",
+  "tones": [
+    {"freq": 587, "ms": 160, "amp": 0.28, "gap": 60},
+    {"freq": 880, "ms": 160, "amp": 0.28, "gap": 60},
+    {"freq": 1175, "ms": 340, "amp": 0.30, "gap": 1000}
+  ]
+}

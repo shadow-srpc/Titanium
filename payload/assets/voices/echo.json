@@ -1,0 +1,8 @@
+{
+  "id": "echo",
+  "name": "Echo",
+  "description": "Slow and low and calm, good for reminders at night.",
+  "rate": -4,
+  "pitch": "-18%",
+  "prefer": "Mark"
+}
