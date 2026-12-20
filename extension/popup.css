@@ -1,4 +1,4 @@
-/* PowerGuard extension popup. Matches the desktop app Theme::Blue by default:
+/* Titanium Guard extension popup. Matches the desktop app Theme::Blue by default:
    deep blue background #0D1826, blue cards #162232 and cyan accent #60CDFF.
    A matching light blue look follows the system when it asks for light. */
 
@@ -64,7 +64,7 @@ body {
   width: 380px;
   color: var(--text);
   background: var(--bg);
-  font: 13px/1.45 "Segoe UI Variable Text", "Segoe UI", "PowerGuard Text", system-ui, sans-serif;
+  font: 13px/1.45 "Segoe UI Variable Text", "Segoe UI", "Titanium Guard Text", system-ui, sans-serif;
   -webkit-font-smoothing: antialiased;
 }
 
@@ -1321,7 +1321,7 @@ body.alert-page:not(.tone-crit):not(.tone-warn):not(.tone-ok):not(.tone-info) .a
 /* ---------- fonts ---------- */
 
 @font-face {
-  font-family: "PowerGuard Text";
+  font-family: "Titanium Guard Text";
   src: url("fonts/Ubuntu-Light.ttf") format("truetype");
   font-weight: 300 400;
 }
@@ -1334,7 +1334,7 @@ body.alert-page:not(.tone-crit):not(.tone-warn):not(.tone-ok):not(.tone-info) .a
 
 /* Settings, System, Accessibility: Dyslexia-friendly text. */
 body.dyslexic {
-  font-family: "OpenDyslexic", "Segoe UI", "PowerGuard Text", system-ui, sans-serif;
+  font-family: "OpenDyslexic", "Segoe UI", "Titanium Guard Text", system-ui, sans-serif;
   letter-spacing: 0.015em;
   line-height: 1.6;
 }

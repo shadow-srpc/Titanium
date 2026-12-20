@@ -24,7 +24,7 @@ fn main() {
     if !script.is_file() {
         if manual {
             info(
-                "No rollback is ready. Open PowerGuard, go to Settings > System > Updates, press Rollback and pick a version.",
+                "No rollback is ready. Open Titanium Guard, go to Settings > System > Updates, press Rollback and pick a version.",
             );
         }
         log("rollback: no prepared rollback script was found");

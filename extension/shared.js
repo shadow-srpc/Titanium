@@ -59,7 +59,7 @@ function nextOccurrence(reminder, nowMs) {
     }
     return start.getTime();
   }
-  // Custom weekdays, Sunday first, the same order PowerGuard saves.
+  // Custom weekdays, Sunday first, the same order Titanium Guard saves.
   const days = Array.isArray(reminder.days) ? reminder.days : [];
   const first = start.getTime();
   for (let offset = 0; offset < 8; offset += 1) {
@@ -75,7 +75,7 @@ function nextOccurrence(reminder, nowMs) {
   return null;
 }
 
-// True when a "PowerGuard is closed" reminder is due. `lastMs` of 0 means no
+// True when a "Titanium Guard is closed" reminder is due. `lastMs` of 0 means no
 // reminder has been shown yet, so the first check after the browser starts
 // shows one.
 function closedReminderDue(nowMs, lastMs, everyMinutes, appRunning) {

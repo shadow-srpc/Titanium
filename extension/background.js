@@ -1,4 +1,4 @@
-// Polls PowerGuard through the helper program, shows the level on the icon and
+// Polls Titanium Guard through the helper program, shows the level on the icon and
 // raises one alert for a low battery or a calendar event: a small window or a
 // browser notification, never both.
 importScripts("shared.js");
@@ -62,7 +62,7 @@ async function openAlert(title, message, kind) {
   const query =
     `title=${encodeURIComponent(title)}` +
     `&message=${encodeURIComponent(message)}` +
-    `&kind=${encodeURIComponent(kind || "PowerGuard")}` +
+    `&kind=${encodeURIComponent(kind || "Titanium Guard")}` +
     `&dyslexic=${look.dyslexic_font ? 1 : 0}` +
     `&contrast=${look.high_contrast ? 1 : 0}` +
     `&motion=${motion}` +
@@ -109,7 +109,7 @@ async function sendToHost(request) {
     if (reply && typeof reply === "object") {
       return reply;
     }
-    return { ok: false, error: "The PowerGuard helper gave no answer." };
+    return { ok: false, error: "The Titanium Guard helper gave no answer." };
   } catch (error) {
     return {
       ok: false,
@@ -129,7 +129,7 @@ async function notify(id, title, message) {
     return;
   }
   if (alertStyle(stored) === "window") {
-    if (await openAlert(title, message, "PowerGuard")) {
+    if (await openAlert(title, message, "Titanium Guard")) {
       return;
     }
   }
@@ -147,11 +147,11 @@ async function notifyClosed(title, message) {
     }
   }
   await showNotification(CLOSED_NOTE_ID, title, message, {
-    buttons: [{ title: "Open PowerGuard" }],
+    buttons: [{ title: "Open Titanium Guard" }],
   });
 }
 
-// While PowerGuard is closed, its own alarms cannot sound. Remind the user to
+// While Titanium Guard is closed, its own alarms cannot sound. Remind the user to
 // open it, no more often than the interval chosen in the popup.
 async function checkClosed(state) {
   const stored = await chrome.storage.local.get([
@@ -175,8 +175,8 @@ async function checkClosed(state) {
         typeof battery.percent === "number"
           ? ` The battery is at ${battery.percent} percent.`
           : "";
-      const message = `Open PowerGuard so its battery alarms can sound.${level}`;
-      await notifyClosed("PowerGuard is closed", message);
+      const message = `Open Titanium Guard so its battery alarms can sound.${level}`;
+      await notifyClosed("Titanium Guard is closed", message);
     }
     return;
   }
@@ -249,7 +249,7 @@ async function checkEvents(state) {
       changed = true;
       await notify(
         `powerguard-event-${key}`,
-        reminder.name || "PowerGuard event",
+        reminder.name || "Titanium Guard event",
         `Starts at ${clockText(reminder.hour, reminder.minute)}.`
       );
     }

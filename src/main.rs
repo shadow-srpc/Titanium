@@ -983,7 +983,7 @@ fn ics_calendar(s: &Settings) -> (String, usize) {
         secs % 60
     );
     let mut out = String::from(
-        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//PowerGuard//Battery monitor//EN\r\nCALSCALE:GREGORIAN\r\n",
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Titanium Guard//Battery monitor//EN\r\nCALSCALE:GREGORIAN\r\n",
     );
     let mut count = 0;
     for r in s.reminders.iter().filter(|r| r.enabled) {
@@ -4000,7 +4000,7 @@ fn vault_decrypt(blob: &str, key: &[u8; 32]) -> Result<String, String> {
     let rest = blob
         .strip_prefix("v2:")
         .or_else(|| blob.strip_prefix("v1:"))
-        .ok_or("The vault file is not a PowerGuard vault.")?;
+        .ok_or("The vault file is not a Titanium Guard vault.")?;
     let (nonce, body) = rest
         .split_once(':')
         .ok_or("The vault file is damaged.")?;
@@ -5921,6 +5921,33 @@ mod win {
         unsafe { FindWindowW(std::ptr::null(), text.as_ptr()) as isize }
     }
 
+    /// Remove the Windows frame and title bar from a popup viewport.
+    pub fn frameless(v: isize) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GWL_STYLE, WS_CAPTION, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
+            WS_THICKFRAME,
+        };
+        let Some(win) = handle(v) else { return };
+        unsafe {
+            let style = GetWindowLongPtrW(win, GWL_STYLE);
+            let wanted = (style
+                & !((WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX) as isize))
+                | WS_POPUP as isize;
+            if wanted != style {
+                SetWindowLongPtrW(win, GWL_STYLE, wanted);
+                SetWindowPos(
+                    win,
+                    std::ptr::null_mut(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+            }
+        }
+    }
+
     /// Clip the window to a rounded rectangle, so a corner popup shows the desktop
     /// through its corners instead of looking like a sharp box. `corner` is the
     /// width and height of the corner ellipses, so the visible radius is half of it.
@@ -6018,6 +6045,7 @@ mod win {
     pub fn find(_title: &str) -> isize {
         0
     }
+    pub fn frameless(_v: isize) {}
     pub fn round_corners(_v: isize, _w: i32, _h: i32, _corner: i32) {}
     pub fn square_corners(_v: isize) {}
     pub fn taskbar_button(_v: isize, _show: bool) {}
@@ -8120,7 +8148,7 @@ fn apply_update(new_exe: &Path, plan: &UpdatePlan, tag: &str) -> Result<PathBuf,
     let progress = dir.join("progress.txt");
     script.push_str(&format!("set \"pgprog={}\"\r\n", progress.display()));
     script.push_str("> \"%pgprog%\" echo 5\r\n");
-    script.push_str(">> \"%pgprog%\" echo Waiting for PowerGuard to close\r\n");
+    script.push_str(">> \"%pgprog%\" echo Waiting for Titanium Guard to close\r\n");
     script.push_str(&format!(
         "if not exist {} mkdir {} >nul 2>&1\r\n",
         quoted(&versions),
@@ -8370,7 +8398,7 @@ fn apply_update(new_exe: &Path, plan: &UpdatePlan, tag: &str) -> Result<PathBuf,
     // Put it back under its own name when Windows lets us.
     script.push_str(":restore\r\n");
     script.push_str("> \"%pgprog%\" echo 100\r\n");
-    script.push_str(">> \"%pgprog%\" echo The update did not finish. PowerGuard is open again.\r\n");
+    script.push_str(">> \"%pgprog%\" echo The update did not finish. Titanium Guard is open again.\r\n");
     script.push_str(&format!(
         "echo the update stopped while %step%; putting the previous copy back >> {}\r\n",
         quoted(&log)
@@ -8399,7 +8427,7 @@ fn apply_update(new_exe: &Path, plan: &UpdatePlan, tag: &str) -> Result<PathBuf,
     script.push_str("exit /b 1\r\n");
     script.push_str(":end\r\n");
     script.push_str("> \"%pgprog%\" echo 100\r\n");
-    script.push_str(">> \"%pgprog%\" echo Done. PowerGuard is open again.\r\n");
+    script.push_str(">> \"%pgprog%\" echo Done. Titanium Guard is open again.\r\n");
     script.push_str("del \"%tl%\" >nul 2>&1\r\n");
     // updater.exe removes this script after it exits, so the exit code is not
     // lost to a batch file trying to delete itself first.
@@ -8408,7 +8436,7 @@ fn apply_update(new_exe: &Path, plan: &UpdatePlan, tag: &str) -> Result<PathBuf,
     // show the failure instead of claiming that the new version is running.
     script.push_str(":failed\r\n");
     script.push_str("> \"%pgprog%\" echo 100\r\n");
-    script.push_str(">> \"%pgprog%\" echo The update did not finish. PowerGuard is open again.\r\n");
+    script.push_str(">> \"%pgprog%\" echo The update did not finish. Titanium Guard is open again.\r\n");
     script.push_str("del \"%tl%\" >nul 2>&1\r\n");
     script.push_str("exit /b 1\r\n");
     fs::write(&batch, script).map_err(|e| format!("cannot write the update script: {e}"))?;
@@ -10951,7 +10979,7 @@ fn apply_rollback(previous: &Path, version: &str) -> Result<(), String> {
     let progress = dir.join("progress.txt");
     script.push_str(&format!("set \"pgprog={}\"\r\n", progress.display()));
     script.push_str("> \"%pgprog%\" echo 5\r\n");
-    script.push_str(">> \"%pgprog%\" echo Waiting for PowerGuard to close\r\n");
+    script.push_str(">> \"%pgprog%\" echo Waiting for Titanium Guard to close\r\n");
     script.push_str(&format!(
         "if not exist {} mkdir {} >nul 2>&1\r\n",
         quoted(&versions),
@@ -11094,14 +11122,14 @@ fn apply_rollback(previous: &Path, version: &str) -> Result<(), String> {
     // folder as a kept build, so roll back again or move forward later.
     script.push_str(":started\r\n");
     script.push_str("> \"%pgprog%\" echo 100\r\n");
-    script.push_str(">> \"%pgprog%\" echo Done. PowerGuard is open again.\r\n");
+    script.push_str(">> \"%pgprog%\" echo Done. Titanium Guard is open again.\r\n");
     script.push_str("goto end\r\n");
     // The earlier copy did not start: put this one back, and put its data back
     // too when the earlier version's data had already been loaded.
     script.push_str(":restore\r\n");
     script.push_str("set \"pgfail=1\"\r\n");
     script.push_str("> \"%pgprog%\" echo 100\r\n");
-    script.push_str(">> \"%pgprog%\" echo The earlier version did not start. PowerGuard is open again.\r\n");
+    script.push_str(">> \"%pgprog%\" echo The earlier version did not start. Titanium Guard is open again.\r\n");
     script.push_str(&format!(
         "echo the earlier copy did not start; putting this one back >> {}\r\n",
         quoted(&log)
@@ -11138,7 +11166,7 @@ fn apply_rollback(previous: &Path, version: &str) -> Result<(), String> {
     script.push_str(":backup_failed\r\n");
     script.push_str("set \"pgfail=1\"\r\n");
     script.push_str("> \"%pgprog%\" echo 100\r\n");
-    script.push_str(">> \"%pgprog%\" echo The data backup failed. PowerGuard is open again.\r\n");
+    script.push_str(">> \"%pgprog%\" echo The data backup failed. Titanium Guard is open again.\r\n");
     script.push_str(&format!(
         "echo the data backup failed; putting the current copy back >> {}\r\n",
         quoted(&log)
@@ -11160,7 +11188,7 @@ fn apply_rollback(previous: &Path, version: &str) -> Result<(), String> {
     script.push_str(":giveup\r\n");
     script.push_str("set \"pgfail=1\"\r\n");
     script.push_str("> \"%pgprog%\" echo 100\r\n");
-    script.push_str(">> \"%pgprog%\" echo The rollback did not finish. PowerGuard is open again.\r\n");
+    script.push_str(">> \"%pgprog%\" echo The rollback did not finish. Titanium Guard is open again.\r\n");
     script.push_str(&format!(
         "echo the running copy stayed locked >> {}\r\n",
         quoted(&log)
@@ -13764,7 +13792,7 @@ fn usage_seconds(days: &[UsageDay], day: i64, app: &str) -> u64 {
 }
 
 /// Send a window to the taskbar. The app keeps running, so the user can bring
-/// it back, and PowerGuard sends it away again if it is still locked.
+/// it back, and Titanium Guard sends it away again if it is still locked.
 #[cfg(windows)]
 fn minimize_window(hwnd: isize) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_MINIMIZE};
@@ -14918,10 +14946,10 @@ impl App {
         let look = lock_look(ctx, Some(&self.settings));
         let error = self.lock_err.clone();
         let repeat = if cfg.every_restart {
-            "PowerGuard asks for the password each time it starts.".to_string()
+            "Titanium Guard asks for the password each time it starts.".to_string()
         } else {
             format!(
-                "PowerGuard locks itself after {} {}.",
+                "Titanium Guard locks itself after {} {}.",
                 cfg.after_value.max(1),
                 cfg.after_unit.label()
             )
@@ -15130,7 +15158,7 @@ impl App {
                 }
                 ui.add_space(4.0);
                 ui.label(gray(
-                    "The download is checked against its sha256 first. Then PowerGuard closes, the updater swaps the file and the new version opens by itself. Your settings and history stay.",
+                    "The download is checked against its sha256 first. Then Titanium Guard closes, the updater swaps the file and the new version opens by itself. Your settings and history stay.",
                 ));
             });
         // The bar moves only while the download thread reports bytes, so keep
@@ -15759,6 +15787,7 @@ impl App {
         // shape as the corner popup drawn in the main window.
         let hwnd = win::find(&format!("{} alert", brand::NAME));
         if hwnd != 0 {
+            win::frameless(hwnd);
             if alert.style == Style::Corner {
                 let ppp = ctx.pixels_per_point();
                 let px = |v: f32| (v * ppp).round() as i32;
@@ -19901,9 +19930,9 @@ fn vault_export_encrypted(entries: &[VaultEntry], password: &str) -> Result<Stri
 
 fn vault_import_encrypted(text: &str, password: &str) -> Result<Vec<VaultEntry>, String> {
     let json: serde_json::Value = serde_json::from_str(text)
-        .map_err(|_| "That file is not a PowerGuard encrypted export.".to_string())?;
+        .map_err(|_| "That file is not a Titanium Guard encrypted export.".to_string())?;
     if json.get("format").and_then(|v| v.as_str()) != Some("powerguard-vault") {
-        return Err("That file is not a PowerGuard encrypted export.".to_string());
+        return Err("That file is not a Titanium Guard encrypted export.".to_string());
     }
     let salt = json
         .get("salt")
@@ -20671,7 +20700,7 @@ fn vault_page(ui: &mut egui::Ui, vault: &mut VaultUi, page: &mut Page, offline: 
                 "vault.json holds a random salt, the key cost, one encrypted block, and a flag and time. The master password is not written anywhere, and no hash of it is kept. The key is PBKDF2-HMAC-SHA256 with 600,000 rounds, Bitwarden's earlier default, and it is 256 bits, so a quantum search still leaves 128 bits. The entries are opened with ChaCha20-Poly1305, so a changed file fails instead of showing different passwords.",
             ));
             ui.label(gray(
-                "The vault locks when PowerGuard closes, when the app lock locks, and after five minutes without use. There is no password reset.",
+                "The vault locks when Titanium Guard closes, when the app lock locks, and after five minutes without use. There is no password reset.",
             ));
         });
         return;
@@ -20918,7 +20947,7 @@ fn vault_page(ui: &mut egui::Ui, vault: &mut VaultUi, page: &mut Page, offline: 
 
     card(ui, "IMPORT AND EXPORT", |ui| {
         ui.label(gray(
-            "Reads Bitwarden JSON and CSV, and PowerGuard's own encrypted export. Writes a Bitwarden JSON or CSV file that other managers can read.",
+            "Reads Bitwarden JSON and CSV, and Titanium Guard's own encrypted export. Writes a Bitwarden JSON or CSV file that other managers can read.",
         ));
         ui.horizontal_wrapped(|ui| {
             ui.label("Export password:");
@@ -22047,7 +22076,7 @@ fn focus_card(ui: &mut egui::Ui, s: &mut Settings, snap: &Snap, shared: &Arc<Sha
             if primary_button(ui, "End focus session").clicked() {
                 shared.end_focus(false);
             }
-            ui.label(gray("Closing PowerGuard also ends the session; press End first to keep this time."));
+            ui.label(gray("Closing Titanium Guard also ends the session; press End first to keep this time."));
         } else {
             ui.label(gray(
                 "Block chosen programs for a set time. They go to the taskbar each time they come to the front, and the time you finish is kept in the summary below.",
@@ -22941,7 +22970,7 @@ fn reminder_editor(ui: &mut egui::Ui, r: &mut Reminder, id: &str, shared: &Arc<S
     });
     ui.checkbox(
         &mut r.style.separate_window,
-        "Show this reminder in its own window while PowerGuard is open",
+        "Show this reminder in its own window while Titanium Guard is open",
     );
     ui.checkbox(&mut r.style.voice, "Also speak it out loud");
     if ui.button("Test this reminder").clicked() {
@@ -23324,7 +23353,7 @@ fn look_card(
         });
         ui.checkbox(
             &mut a.separate_window,
-            "Show this alert in its own window while PowerGuard is open",
+            "Show this alert in its own window while Titanium Guard is open",
         );
         ui.label(gray(
             "The app stays open behind it, and the alert opens in the corner, large window or whole screen chosen above, the same as when the app is in the tray.",
@@ -23632,7 +23661,7 @@ fn tab_extras(ui: &mut egui::Ui, s: &mut Settings, snap: &Snap, shared: &Arc<Sha
             "Send a locked app, or one over its time, to the taskbar",
         );
         ui.label(gray(
-            "Off by default. With it on, a locked program leaves the screen each time it comes to the front, and a program that has used its daily minutes leaves the same way. The app keeps running, so the taskbar brings it back, and PowerGuard sends it away again. The minutes counted are the time in front kept by app usage tracking, so turn that on too.",
+            "Off by default. With it on, a locked program leaves the screen each time it comes to the front, and a program that has used its daily minutes leaves the same way. The app keeps running, so the taskbar brings it back, and Titanium Guard sends it away again. The minutes counted are the time in front kept by app usage tracking, so turn that on too.",
         ));
         ui.add_enabled_ui(s.app_guard_on, |ui| {
             let mut remove = None;
@@ -23752,7 +23781,7 @@ fn tab_security(ui: &mut egui::Ui, s: &mut Settings) {
         }
         if !cfg.enabled {
             ui.label(gray(
-                "A password stops anyone at this PC from opening PowerGuard. It also encrypts your settings, profiles, alarms and history on disk with Windows encryption. There is no reset: if you forget it, the files cannot be read.",
+                "A password stops anyone at this PC from opening Titanium Guard. It also encrypts your settings, profiles, alarms and history on disk with Windows encryption. There is no reset: if you forget it, the files cannot be read.",
             ));
             let (a_id, b_id) = (egui::Id::new("lock_new_a"), egui::Id::new("lock_new_b"));
             let mut a = ui.data(|d| d.get_temp::<String>(a_id)).unwrap_or_default();
@@ -23807,7 +23836,7 @@ fn tab_security(ui: &mut egui::Ui, s: &mut Settings) {
             ui.radio_value(
                 &mut every,
                 true,
-                "Ask for the password when PowerGuard starts",
+                "Ask for the password when Titanium Guard starts",
             );
             ui.horizontal(|ui| {
                 ui.radio_value(&mut every, false, "Lock again after");
@@ -24004,7 +24033,7 @@ fn tab_security(ui: &mut egui::Ui, s: &mut Settings) {
             }
         });
         ui.label(gray(
-            "Press the key, or the Start the input block now button, to stop the mouse, the touchpad and the keyboard for 5 minutes. There is no key to end the lock early: it ends by itself after 5 minutes. The cover follows the app appearance, shows a countdown and a card on every screen, and stays out of screen capture, so a remote viewer still sees the desktop under it. Input that Windows marks as injected gets through, which is how a remote viewer such as AnyViewer sends its input. A remote tool with its own driver cannot be told apart from real hardware, so its input is blocked too. While the lock runs, PowerGuard pauses Precision TouchPad gestures such as three and four finger swipes, taps and pinch zoom, and restores your settings when the lock ends. Some older touchpad drivers do not read these Windows settings. A Windows admin prompt (UAC) opens a protected screen that this cannot block. A window that runs as administrator only takes blocked input while PowerGuard runs as administrator too.",
+            "Press the key, or the Start the input block now button, to stop the mouse, the touchpad and the keyboard for 5 minutes. There is no key to end the lock early: it ends by itself after 5 minutes. The cover follows the app appearance, shows a countdown and a card on every screen, and stays out of screen capture, so a remote viewer still sees the desktop under it. Input that Windows marks as injected gets through, which is how a remote viewer such as AnyViewer sends its input. A remote tool with its own driver cannot be told apart from real hardware, so its input is blocked too. While the lock runs, Titanium Guard pauses Precision TouchPad gestures such as three and four finger swipes, taps and pinch zoom, and restores your settings when the lock ends. Some older touchpad drivers do not read these Windows settings. A Windows admin prompt (UAC) opens a protected screen that this cannot block. A window that runs as administrator only takes blocked input while Titanium Guard runs as administrator too.",
         ));
     });
 }
@@ -24286,7 +24315,7 @@ fn tab_system(
                         }
                     });
                     ui.label(gray(
-                        "PowerGuard closes, saves your current data in the backups folder, replaces its own file and opens the new version.",
+                        "Titanium Guard closes, saves your current data in the backups folder, replaces its own file and opens the new version.",
                     ));
                 });
         }
@@ -24473,12 +24502,12 @@ fn tab_system(
                     ));
                 } else {
                     ui.label(gray(
-                        "This puts PowerGuard in the machine-wide Windows Run key, so every account starts it when it signs in. Each account keeps its own settings.",
+                        "This puts Titanium Guard in the machine-wide Windows Run key, so every account starts it when it signs in. Each account keeps its own settings.",
                     ));
                     if !is_elevated() {
                         ui.label(
                             RichText::new(
-                                "All-account startup needs administrator rights. Restart PowerGuard as administrator once to add it.",
+                                "All-account startup needs administrator rights. Restart Titanium Guard as administrator once to add it.",
                             )
                             .small()
                             .color(Color32::from_rgb(251, 146, 60)),
@@ -24666,7 +24695,7 @@ fn tab_system(
         }
         ui.checkbox(&mut s.auto_report_bugs, "Automatically report bugs");
         ui.label(gray(
-            "If PowerGuard crashes, save a bug report with the last log lines. It is sent with your GitHub token when one is set, or opened on GitHub for you to send.",
+            "If Titanium Guard crashes, save a bug report with the last log lines. It is sent with your GitHub token when one is set, or opened on GitHub for you to send.",
         ));
         ui.horizontal_wrapped(|ui| {
             if ui
@@ -25185,7 +25214,7 @@ fn unlock_window() -> bool {
             let look = lock_look(ctx, None);
             let error = self.err.clone();
             let repeat = "There is no password reset. \
-                          PowerGuard asks for the password each time it starts.";
+                          Titanium Guard asks for the password each time it starts.";
             let go = {
                 let mut screen = lock_ui::Screen {
                     brand: brand::NAME,

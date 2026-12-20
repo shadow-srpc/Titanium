@@ -591,7 +591,7 @@ class MonitorService : Service() {
             } else {
                 if (s.updateAlarmSound) playUpdateTone()
                 if (s.updateSpeak) {
-                    Speech.speak(this, "PowerGuard update available. ${Updater.title(release)}")
+                    Speech.speak(this, "Titanium Guard update available. ${Updater.title(release)}")
                 }
             }
         }
@@ -732,7 +732,7 @@ class MonitorService : Service() {
                     forceMessageCheck = true
                     nextMessageCheck = 0L
                 }
-                "speak" -> Speech.speak(this, cmd.arg.ifBlank { "PowerGuard command" })
+                "speak" -> Speech.speak(this, cmd.arg.ifBlank { "Titanium Guard command" })
             }
         }
         kick()

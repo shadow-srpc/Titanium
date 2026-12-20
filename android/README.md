@@ -6,7 +6,7 @@ This Android app was made by AI.
 
 This folder holds the Android app. It is a separate program from the Windows
 app in the parent folder, with its own Gradle build and its own folder layout.
-The app uses the same version number as PowerGuard, now 0.43.0. The update
+The app uses the same version number as Titanium Guard, now 0.43.1. The update
 check compares it with the tag of the newest release the setting allows.
 
 ## What it does
@@ -306,7 +306,7 @@ android/PowerGuard.apk
 ```
 
 A check with `aapt2 dump badging` reads the file back as package
-`com.shadow.powerguard`, version name 0.43.0, version code 53, minimum Android
+`com.shadow.powerguard`, version name 0.43.1, version code 54, minimum Android
 8.0, target Android 14, with the floating alert permission
 (`SYSTEM_ALERT_WINDOW`) and the usage access permission
 (`PACKAGE_USAGE_STATS`). It is signed with the debug key and it is not in git:

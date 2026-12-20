@@ -70,8 +70,8 @@ fn private_key() -> Result<[u8; 32], String> {
 }
 
 fn usage() {
-    println!("PowerGuard decrypt-data");
-    println!("Decrypts the technical details in PowerGuard bug reports and suggestions.");
+    println!("Titanium Guard decrypt-data");
+    println!("Decrypts the technical details in Titanium Guard bug reports and suggestions.");
     println!();
     println!("Usage:");
     println!("  decrypt-data.exe               reads data.txt, tmp_data.txt and saved reports");

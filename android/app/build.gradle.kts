@@ -13,8 +13,8 @@ android {
         targetSdk = 34
         // The Android app has its own version, because it changes on its own
         // schedule. The release check compares this name with the GitHub tag.
-        versionCode = 53
-        versionName = "0.43.0"
+        versionCode = 54
+        versionName = "0.43.1"
     }
 
     buildTypes {

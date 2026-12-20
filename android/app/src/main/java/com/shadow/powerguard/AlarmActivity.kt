@@ -243,7 +243,7 @@ class AlarmActivity : AppCompatActivity() {
             AlertKind.WARNING ->
                 "Battery is at or below ${settings.warnLevel}%. Charge the device soon."
             AlertKind.UPDATE ->
-                "A new version of PowerGuard is available. Open Settings, Updates to download it."
+                "A new version of Titanium Guard is available. Open Settings, Updates to download it."
             else -> "Charge the device now."
         }
         info.visibility = if (settings.alertShowReading) View.VISIBLE else View.GONE

@@ -72,7 +72,7 @@ object Report {
     ): String {
         val t = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date())
         val builder = StringBuilder()
-        builder.append("PowerGuard ").append(kindTitle).append("\n\n")
+        builder.append("Titanium Guard ").append(kindTitle).append("\n\n")
         builder.append("User says:\n\"").append(userText.trim()).append("\"\n\n")
         builder.append("--- diagnostics ---\n")
         builder.append("Version: ").append(Updater.currentVersion(context)).append("\n")
@@ -155,10 +155,10 @@ object Report {
         try {
             val s = Settings.get(context)
             if (!s.autoReportBugs || s.offlineOn) return
-            val summary = "PowerGuard crashed on ${thread.name}: ${error.javaClass.simpleName}: ${error.message ?: ""}"
+            val summary = "Titanium Guard crashed on ${thread.name}: ${error.javaClass.simpleName}: ${error.message ?: ""}"
             val body = reportBody(context, BUG_TITLE, summary, attachLogs = true)
             savePending(context, body)
-            val title = "PowerGuard Bug Report: ${error.javaClass.simpleName}"
+            val title = "Titanium Guard Bug Report: ${error.javaClass.simpleName}"
             val token = s.githubToken.trim()
             val repo = repository(s)
             // Send before the crash handler ends the process, with short timeouts.

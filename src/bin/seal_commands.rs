@@ -24,10 +24,10 @@ const KEYS: &str = "command_keys.txt";
 const SEALED: &str = "execute_command.txt";
 
 const HELP: &str = "\
-PowerGuard sealed commands
+Titanium Guard sealed commands
 
   seal_commands.exe keygen [file]        make the key file (command_keys.txt)
-  seal_commands.exe seal <input> [out]   seal a command list for PowerGuard
+  seal_commands.exe seal <input> [out]   seal a command list for Titanium Guard
   seal_commands.exe open <file>          open a sealed file and print it
 
 seal reads command_keys.txt and writes execute_command.txt unless you give
@@ -72,7 +72,7 @@ fn keygen(path: Option<&String>) -> Result<(), String> {
         .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
     println!("Wrote {}.", path.display());
     println!("Keep this file private: it holds both private keys, and never goes into the build.");
-    println!("Build PowerGuard again so the new key goes into the exe.");
+    println!("Build Titanium Guard again so the new key goes into the exe.");
     Ok(())
 }
 
@@ -82,7 +82,7 @@ fn seal(args: &[String]) -> Result<(), String> {
     )?;
     let output = args.get(1).map(String::as_str).unwrap_or(SEALED);
     let key_text = std::fs::read_to_string(KEYS).map_err(|_| {
-        format!("{KEYS} is missing. Run seal_commands.exe keygen first, then build PowerGuard again.")
+        format!("{KEYS} is missing. Run seal_commands.exe keygen first, then build Titanium Guard again.")
     })?;
     let keys = sealed::keys_in(&key_text)?;
     let plain = std::fs::read(input).map_err(|e| format!("cannot read {input}: {e}"))?;
@@ -95,7 +95,7 @@ fn seal(args: &[String]) -> Result<(), String> {
     let sealed = sealed::seal(&plain, &keys.box_public, &keys.sign_private)?;
     std::fs::write(output, sealed).map_err(|e| format!("cannot write {output}: {e}"))?;
     println!("Sealed {} bytes into {output}.", plain.len());
-    println!("Commit {output}. PowerGuard opens it with the key in its build.");
+    println!("Commit {output}. Titanium Guard opens it with the key in its build.");
     Ok(())
 }
 

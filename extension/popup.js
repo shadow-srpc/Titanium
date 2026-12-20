@@ -1,4 +1,4 @@
-// The popup: status, analytics, settings and logs from the PowerGuard data
+// The popup: status, analytics, settings and logs from the Titanium Guard data
 // files, through the helper program. Every control is disabled while the app
 // runs or the app lock is on, because the app owns the files then.
 
@@ -140,10 +140,10 @@ async function loadPopupAlerts() {
   button.setAttribute("aria-pressed", String(on));
   document.getElementById("popup_alerts").checked = windowOn;
   document.getElementById("popup_note").textContent = !on
-    ? "Low battery and event alerts are off. The reminder to open PowerGuard is a separate setting; the switch below sets how it appears."
+    ? "Low battery and event alerts are off. The reminder to open Titanium Guard is a separate setting; the switch below sets how it appears."
     : windowOn
-      ? "A low battery and an event open one small window with the message and a short beep. The reminder to open PowerGuard is separate."
-      : "A low battery and an event use one browser notification. The reminder to open PowerGuard is separate.";
+      ? "A low battery and an event open one small window with the message and a short beep. The reminder to open Titanium Guard is separate."
+      : "A low battery and an event use one browser notification. The reminder to open Titanium Guard is separate.";
 }
 
 function wirePopupAlerts() {
@@ -186,16 +186,16 @@ function renderReminder(state) {
   const period = minutes === 1 ? "minute" : minutes === 60 ? "hour" : `${minutes} minutes`;
   note.className = "note";
   if (!state || !state.ok) {
-    note.textContent = "Needs the helper program to know whether PowerGuard is open.";
+    note.textContent = "Needs the helper program to know whether Titanium Guard is open.";
     return;
   }
   if (state.app_running) {
-    note.textContent = "PowerGuard is open. This reminder waits until it is closed.";
+    note.textContent = "Titanium Guard is open. This reminder waits until it is closed.";
     return;
   }
   note.textContent = on
-    ? `PowerGuard is closed, so its alarms cannot sound. This browser reminds you every ${period}. This reminder is separate from the low battery and event alerts. The Browser alerts switch below sets how it appears.`
-    : "PowerGuard is closed. Reminders are off, so nothing will tell you.";
+    ? `Titanium Guard is closed, so its alarms cannot sound. This browser reminds you every ${period}. This reminder is separate from the low battery and event alerts. The Browser alerts switch below sets how it appears.`
+    : "Titanium Guard is closed. Reminders are off, so nothing will tell you.";
 }
 
 function fillHours() {
@@ -224,7 +224,7 @@ async function refresh() {
   render(currentState);
 }
 
-// The popup follows the look chosen in PowerGuard: dyslexia-friendly text,
+// The popup follows the look chosen in Titanium Guard: dyslexia-friendly text,
 // reduced motion and high contrast. Motion set to Auto follows Windows.
 function appearance(state) {
   const look = (state && state.appearance) || {};
@@ -267,7 +267,7 @@ function render(state) {
 
   document.getElementById("percent").textContent = percent == null ? "--" : String(percent);
   document.getElementById("state").textContent = !ok
-    ? "Cannot read PowerGuard"
+    ? "Cannot read Titanium Guard"
     : percent == null
       ? "Battery level unknown"
       : battery.plugged
@@ -300,7 +300,7 @@ function render(state) {
         ? "Live level from Windows"
         : "";
   document.getElementById("source").textContent =
-    ok && !state.app_running ? `${source} · PowerGuard is closed` : source;
+    ok && !state.app_running ? `${source} · Titanium Guard is closed` : source;
 
   renderSpark(state && state.samples);
   renderFacts(state);
@@ -551,7 +551,7 @@ function renderAnalytics(state) {
 
   if (!state || !state.ok) {
     host.textContent = "No data yet.";
-    note.textContent = "Start PowerGuard once so it writes its data files.";
+    note.textContent = "Start Titanium Guard once so it writes its data files.";
     renderUsage(state);
     return;
   }
@@ -617,11 +617,11 @@ function renderAnalytics(state) {
     ? "The chart shows the last 24 hours."
     : rangeMode === "all"
       ? days < 1
-        ? "PowerGuard kept less than a day of battery history, so the chart shows all of it."
+        ? "Titanium Guard kept less than a day of battery history, so the chart shows all of it."
         : `The chart shows all ${days.toFixed(1)} days of battery history kept on this PC.`
       : days < 1
-        ? "PowerGuard kept less than a day of samples, so the chart shows all of it."
-        : `PowerGuard kept ${days.toFixed(1)} days of samples, so the chart shows all of them.`;
+        ? "Titanium Guard kept less than a day of samples, so the chart shows all of it."
+        : `Titanium Guard kept ${days.toFixed(1)} days of samples, so the chart shows all of them.`;
   note.textContent = `${
     perHour == null
       ? "Not enough time on battery in this range to show a drain."
@@ -648,7 +648,7 @@ function renderUsage(state) {
   }
   if (!state.app_usage_on) {
     note.textContent =
-      "App use tracking is off. Turn on Track app use above, or in PowerGuard under Settings, Extras.";
+      "App use tracking is off. Turn on Track app use above, or in Titanium Guard under Settings, Extras.";
     return;
   }
 
@@ -713,7 +713,7 @@ function renderLogs(state) {
 
   if (!state || !state.ok) {
     host.textContent = "No log to read yet.";
-    note.textContent = "Start PowerGuard once so it writes its log.";
+    note.textContent = "Start Titanium Guard once so it writes its log.";
     return;
   }
   const log = state.log || { name: "", lines: [] };
@@ -729,7 +729,7 @@ function renderLogs(state) {
     host.scrollTop = host.scrollHeight;
   }
   note.textContent =
-    "The last 80 lines of the newest log file. Webhook addresses are hidden before a line leaves PowerGuard.";
+    "The last 80 lines of the newest log file. Webhook addresses are hidden before a line leaves Titanium Guard.";
 }
 
 function wireLogChips() {
@@ -789,12 +789,12 @@ function renderProfile(state) {
     return;
   }
   if (state.app_running) {
-    note.textContent = "Close PowerGuard to switch profile.";
+    note.textContent = "Close Titanium Guard to switch profile.";
   } else if (state.per_profile) {
     note.textContent =
-      "Each profile keeps its own alarm settings, so switch profiles in PowerGuard.";
+      "Each profile keeps its own alarm settings, so switch profiles in Titanium Guard.";
   } else {
-    note.textContent = "Switching here changes the profile PowerGuard uses the next time it starts.";
+    note.textContent = "Switching here changes the profile Titanium Guard uses the next time it starts.";
   }
 }
 
@@ -855,7 +855,7 @@ function renderSettings(state) {
     : state.locked
       ? "app lock is on"
       : state.app_running
-        ? "close PowerGuard to edit"
+        ? "close Titanium Guard to edit"
         : "saved to settings.json";
 
   const note = document.getElementById("settings-note");
@@ -868,30 +868,30 @@ function renderSettings(state) {
   if (!state || !state.ok) {
     note.textContent =
       state && state.missingHost
-        ? "PowerGuard is not installed, or its browser link is missing. Install PowerGuard, then run setup again."
+        ? "Titanium Guard is not installed, or its browser link is missing. Install Titanium Guard, then run setup again."
         : (state && state.error) || "The helper program gave no answer.";
     note.className = "note bad";
     return;
   }
   if (state.locked) {
     note.textContent =
-      "App lock is on, so PowerGuard has encrypted its data. Turn the lock off in PowerGuard to let the browser read it.";
+      "App lock is on, so Titanium Guard has encrypted its data. Turn the lock off in Titanium Guard to let the browser read it.";
     return;
   }
   if (state.app_running) {
     note.textContent =
-      "PowerGuard is open. It saves its own settings while it runs, so close it before you change them here.";
+      "Titanium Guard is open. It saves its own settings while it runs, so close it before you change them here.";
     return;
   }
   note.textContent =
-    "Changes are written to settings.json. PowerGuard reads them the next time it starts.";
+    "Changes are written to settings.json. Titanium Guard reads them the next time it starts.";
 }
 
 function renderFooter(state, look) {
   const button = document.getElementById("open-app");
   const running = Boolean(state && state.ok && state.app_running);
   button.disabled = running;
-  button.textContent = running ? "PowerGuard is open" : "Open PowerGuard";
+  button.textContent = running ? "Titanium Guard is open" : "Open Titanium Guard";
   const parts = [];
   if (look && look.dyslexic) parts.push("dyslexia text");
   if (look && look.contrast) parts.push("high contrast");
@@ -899,7 +899,7 @@ function renderFooter(state, look) {
   document.getElementById("footnote").textContent =
     state && state.ok
       ? parts.length
-        ? `From PowerGuard: ${parts.join(", ")}`
+        ? `From Titanium Guard: ${parts.join(", ")}`
         : "Reads the local data files"
       : "No data yet";
 }
@@ -907,7 +907,7 @@ function renderFooter(state, look) {
 function showSaveResult(reply) {
   if (reply && reply.ok) {
     currentState = reply;
-    noteOverride = "Saved. Start PowerGuard to use the new settings.";
+    noteOverride = "Saved. Start Titanium Guard to use the new settings.";
   } else {
     noteOverride = (reply && reply.error) || "Could not save the change.";
   }
@@ -1019,7 +1019,7 @@ function wire() {
       showSaveResult(reply);
       return;
     }
-    noteOverride = "Starting PowerGuard...";
+    noteOverride = "Starting Titanium Guard...";
     render(currentState);
     setTimeout(() => {
       noteOverride = null;

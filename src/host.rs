@@ -78,7 +78,7 @@ fn state() -> Value {
         return json!({
             "ok": false,
             "error": format!(
-                "No PowerGuard data folder at {}. Start PowerGuard once.",
+                "No Titanium Guard data folder at {}. Start Titanium Guard once.",
                 dir.display()
             ),
         });
@@ -269,7 +269,7 @@ fn vault_status() -> Value {
         return json!({
             "ok": true,
             "enabled": true,
-            "reason": "App lock is on, so the vault cannot be read by the browser. Turn the app lock off in PowerGuard first.",
+            "reason": "App lock is on, so the vault cannot be read by the browser. Turn the app lock off in Titanium Guard first.",
         });
     }
     let Some(value) = value else {
@@ -297,13 +297,13 @@ fn vault_unlock(request: &Value) -> Value {
     let (value, locked) = read_json(&path);
     if locked {
         return failure(
-            "App lock is on, so the browser cannot read the vault. Turn the app lock off in PowerGuard first."
+            "App lock is on, so the browser cannot read the vault. Turn the app lock off in Titanium Guard first."
                 .to_string(),
         );
     }
     let Some(value) = value else {
         return failure(
-            "No vault yet. Turn it on in PowerGuard, on the Vault page.".to_string(),
+            "No vault yet. Turn it on in Titanium Guard, on the Vault page.".to_string(),
         );
     };
     let mut file: crate::VaultFile = match serde_json::from_value(value) {
@@ -311,7 +311,7 @@ fn vault_unlock(request: &Value) -> Value {
         Err(_) => return failure("The vault file is damaged.".to_string()),
     };
     if !file.enabled {
-        return failure("The vault is off in PowerGuard.".to_string());
+        return failure("The vault is off in Titanium Guard.".to_string());
     }
     match crate::vault_open(&mut file, password, false) {
         Ok((entries, mut key, _)) => {
@@ -695,26 +695,26 @@ fn set(request: &Value) -> Value {
     let dir = data_dir();
     if !dir.is_dir() {
         return failure(format!(
-            "No PowerGuard data folder at {}.",
+            "No Titanium Guard data folder at {}.",
             dir.display()
         ));
     }
     if app_running() {
         return failure(
-            "PowerGuard is open. Close it, then change the settings.".to_string(),
+            "Titanium Guard is open. Close it, then change the settings.".to_string(),
         );
     }
     let path = dir.join("settings.json");
     let (parsed, locked) = read_json(&path);
     if locked {
         return failure(
-            "App lock is on, so the data is encrypted. Turn the lock off in PowerGuard first."
+            "App lock is on, so the data is encrypted. Turn the lock off in Titanium Guard first."
                 .to_string(),
         );
     }
     let Some(settings) = parsed else {
         return failure(format!(
-            "{} could not be read as JSON. Start PowerGuard once, then close it and try again.",
+            "{} could not be read as JSON. Start Titanium Guard once, then close it and try again.",
             path.display()
         ));
     };
@@ -858,13 +858,13 @@ fn apply_patch(
                     .unwrap_or(false)
                 {
                     return Err(
-                        "That profile needs the app-lock password, so choose it in PowerGuard."
+                        "That profile needs the app-lock password, so choose it in Titanium Guard."
                             .to_string(),
                     );
                 }
                 if per_profile {
                     return Err(
-                        "Each profile keeps its own alarm settings, so switch profiles in PowerGuard."
+                        "Each profile keeps its own alarm settings, so switch profiles in Titanium Guard."
                             .to_string(),
                     );
                 }
@@ -962,13 +962,13 @@ fn open_app() -> Value {
         .join(env!("PG_BRAND_EXE"));
     if !exe.is_file() {
         return failure(format!(
-            "PowerGuard is not installed at {}.",
+            "Titanium Guard is not installed at {}.",
             exe.display()
         ));
     }
     match std::process::Command::new(&exe).spawn() {
         Ok(_) => json!({ "ok": true }),
-        Err(e) => failure(format!("Cannot start PowerGuard: {e}")),
+        Err(e) => failure(format!("Cannot start Titanium Guard: {e}")),
     }
 }
 
@@ -1162,7 +1162,7 @@ mod tests {
             &patch(&[("active_profile", json!(1))]),
         )
         .unwrap_err();
-        assert!(error.contains("PowerGuard"));
+        assert!(error.contains("Titanium Guard"));
     }
 
     #[test]

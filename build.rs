@@ -356,8 +356,139 @@ fn write_res(ico_path: &Path, res_path: &Path) -> Result<(), String> {
 </assembly>
 "#;
     res_entry(&mut out, 24, 1, manifest.as_bytes());
+    let name = brand_value("name", "Titanium Guard");
+    let publisher = brand_value("publisher", &name);
+    let version = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.0.0".to_string());
+    let info = version_info_resource(&name, &publisher, &version);
+    res_entry(&mut out, 16, 1, &info);
     std::fs::write(res_path, out).map_err(|e| format!("cannot write the icon resource: {e}"))?;
     Ok(())
+}
+
+/// Read one value from brand.toml for the Windows version resource.
+fn brand_value(key: &str, default: &str) -> String {
+    let Ok(text) = std::fs::read_to_string("brand.toml") else {
+        return default.to_string();
+    };
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((name, value)) = line.split_once('=') else {
+            continue;
+        };
+        if !name.trim().eq_ignore_ascii_case(key) {
+            continue;
+        }
+        let mut value = value.trim();
+        if let Some((before, _)) = value.split_once(" #") {
+            value = before.trim();
+        }
+        let value = value.trim_matches(|c| c == '"' || c == '\'');
+        if !value.is_empty() {
+            return value.to_string();
+        }
+    }
+    default.to_string()
+}
+
+fn utf16z(text: &str) -> Vec<u8> {
+    text.encode_utf16()
+        .chain(std::iter::once(0))
+        .flat_map(|unit| unit.to_le_bytes())
+        .collect()
+}
+
+fn pad4(bytes: &mut Vec<u8>) {
+    while bytes.len() % 4 != 0 {
+        bytes.push(0);
+    }
+}
+
+fn version_block(
+    key: &str,
+    value: &[u8],
+    value_len: u16,
+    text: bool,
+    children: &[Vec<u8>],
+) -> Vec<u8> {
+    let mut block = Vec::new();
+    block.extend_from_slice(&0u16.to_le_bytes());
+    block.extend_from_slice(&value_len.to_le_bytes());
+    block.extend_from_slice(&(if text { 1u16 } else { 0u16 }).to_le_bytes());
+    block.extend_from_slice(&utf16z(key));
+    pad4(&mut block);
+    block.extend_from_slice(value);
+    pad4(&mut block);
+    for child in children {
+        block.extend_from_slice(child);
+    }
+    let len = block.len().min(u16::MAX as usize) as u16;
+    block[0..2].copy_from_slice(&len.to_le_bytes());
+    block
+}
+
+fn version_string(key: &str, value: &str) -> Vec<u8> {
+    let value = utf16z(value);
+    version_block(key, &value, (value.len() / 2) as u16, true, &[])
+}
+
+fn version_parts(version: &str) -> [u16; 4] {
+    let mut parts = [0u16; 4];
+    let base = version.split(['-', '+']).next().unwrap_or(version);
+    for (i, part) in base.split('.').take(4).enumerate() {
+        parts[i] = part.parse().unwrap_or(0);
+    }
+    parts
+}
+
+fn version_info_resource(name: &str, publisher: &str, version: &str) -> Vec<u8> {
+    let [major, minor, patch, build] = version_parts(version);
+    let ms = ((major as u32) << 16) | minor as u32;
+    let ls = ((patch as u32) << 16) | build as u32;
+    let mut fixed = Vec::new();
+    for word in [
+        0xFEEF04BDu32,
+        0x00010000,
+        ms,
+        ls,
+        ms,
+        ls,
+        0x3F,
+        0,
+        0x00040004,
+        1,
+        0,
+        0,
+        0,
+    ] {
+        fixed.extend_from_slice(&word.to_le_bytes());
+    }
+    let table = version_block(
+        "040904B0",
+        &[],
+        0,
+        true,
+        &[
+            version_string("CompanyName", publisher),
+            version_string("FileDescription", name),
+            version_string("FileVersion", version),
+            version_string("ProductName", name),
+            version_string("ProductVersion", version),
+        ],
+    );
+    let string_info = version_block("StringFileInfo", &[], 0, true, &[table]);
+    let translation = 0x04B00409u32.to_le_bytes().to_vec();
+    let var = version_block("Translation", &translation, 4, false, &[]);
+    let var_info = version_block("VarFileInfo", &[], 0, true, &[var]);
+    version_block(
+        "VS_VERSION_INFO",
+        &fixed,
+        fixed.len() as u16,
+        false,
+        &[string_info, var_info],
+    )
 }
 
 /// One 32-byte resource header and its padded data.

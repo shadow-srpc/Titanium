@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">PowerGuard</string>
+    <string name="app_name">Titanium Guard</string>
     <string name="settings_title">Settings</string>
     <string name="monitor_watching">Watching the battery</string>
     <string name="alarm_channel">Battery alarms</string>

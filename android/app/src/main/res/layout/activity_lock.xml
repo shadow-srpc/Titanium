@@ -17,7 +17,7 @@
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:layout_marginTop="16dp"
-        android:text="PowerGuard is locked"
+        android:text="Titanium Guard is locked"
         android:textColor="@color/guard_text"
         android:textSize="22sp"
         android:textStyle="bold" />

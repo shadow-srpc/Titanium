@@ -599,7 +599,7 @@ class SettingsActivity : AppCompatActivity() {
                 Ui.actionRow(
                     this,
                     "Do Not Disturb access",
-                    "Android must allow PowerGuard to read the Do Not Disturb state.",
+                    "Android must allow Titanium Guard to read the Do Not Disturb state.",
                     "Allow"
                 ) { openDndAccess() }
             )
@@ -788,7 +788,7 @@ class SettingsActivity : AppCompatActivity() {
                 Ui.actionRow(
                     this,
                     "Usage access",
-                    "Android must allow \"Usage access\" for PowerGuard.",
+                    "Android must allow \"Usage access\" for Titanium Guard.",
                     "Allow"
                 ) {
                     askedForUsage = true
@@ -799,7 +799,7 @@ class SettingsActivity : AppCompatActivity() {
         rows.add(
             Ui.info(
                 this,
-                "Android keeps this record. PowerGuard only reads it while this setting is on. This is a list only: no app limits and no lock for other apps. The PowerGuard app lock stays as it is."
+                "Android keeps this record. Titanium Guard only reads it while this setting is on. This is a list only: no app limits and no lock for other apps. The Titanium Guard app lock stays as it is."
             )
         )
         addCard("App usage", rows)
@@ -827,7 +827,7 @@ class SettingsActivity : AppCompatActivity() {
                     "It goes to the addresses above and bypasses quiet hours, bedtime, Do Not Disturb and Silent mode.",
                     "Send"
                 ) {
-                    Webhook.send(this, "PowerGuard test message")
+                    Webhook.send(this, "Titanium Guard test message")
                     Toast.makeText(
                         this,
                         "Passed to the webhook addresses.",
@@ -946,7 +946,7 @@ class SettingsActivity : AppCompatActivity() {
         rows.add(
             Ui.info(
                 this,
-                "Android cannot install an app by itself. PowerGuard downloads the APK, then you open it to install it."
+                "Android cannot install an app by itself. Titanium Guard downloads the APK, then you open it to install it."
             )
         )
         rows.add(
@@ -1123,7 +1123,7 @@ class SettingsActivity : AppCompatActivity() {
             Ui.switchRow(
                 this,
                 "Automatically report bugs",
-                "If PowerGuard crashes, save a bug report with the last log lines. It is sent with your GitHub token when one is set, or opened on GitHub for you to send.",
+                "If Titanium Guard crashes, save a bug report with the last log lines. It is sent with your GitHub token when one is set, or opened on GitHub for you to send.",
                 s.autoReportBugs
             ) { s.autoReportBugs = it }
         )
@@ -1181,7 +1181,7 @@ class SettingsActivity : AppCompatActivity() {
                             return@setPositiveButton
                         }
                         val body = Report.reportBody(this, kind, text, attach.isChecked)
-                        val title = "PowerGuard $kind: " + text.lineSequence().firstOrNull().orEmpty().take(60)
+                        val title = "Titanium Guard $kind: " + text.lineSequence().firstOrNull().orEmpty().take(60)
                         if (!Report.openIssue(this, title, body)) {
                             Toast.makeText(this, "No browser could open the GitHub issue page.", Toast.LENGTH_LONG).show()
                         }
@@ -1279,7 +1279,7 @@ class SettingsActivity : AppCompatActivity() {
             Notifications.ensure(this)
             getSystemService(android.app.NotificationManager::class.java)?.notify(
                 Notifications.UPDATE_DOWNLOAD_ID,
-                Notifications.updateDownloaded(this, release ?: Updater.Release("", "PowerGuard", "", "", "", 0L, 0L, false), file)
+                Notifications.updateDownloaded(this, release ?: Updater.Release("", "Titanium Guard", "", "", "", 0L, 0L, false), file)
             )
         } catch (e: Exception) {
             // The dialog below is still enough.
@@ -1727,7 +1727,7 @@ class SettingsActivity : AppCompatActivity() {
             askedForDnd = false
             Toast.makeText(
                 this,
-                "Open Android settings, Notifications, Do Not Disturb access, PowerGuard.",
+                "Open Android settings, Notifications, Do Not Disturb access, Titanium Guard.",
                 Toast.LENGTH_LONG
             ).show()
         }
@@ -1746,7 +1746,7 @@ class SettingsActivity : AppCompatActivity() {
         } catch (e: Exception) {
             Toast.makeText(
                 this,
-                "Open Android settings, Apps, PowerGuard, Display over other apps.",
+                "Open Android settings, Apps, Titanium Guard, Display over other apps.",
                 Toast.LENGTH_LONG
             ).show()
         }

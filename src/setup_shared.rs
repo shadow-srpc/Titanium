@@ -407,7 +407,7 @@ fn host_manifest_path() -> PathBuf {
 pub fn host_manifest() -> String {
     serde_json::json!({
         "name": HOST_NAME,
-        "description": "PowerGuard battery and event data for the browser extension",
+        "description": "Titanium Guard battery and event data for the browser extension",
         "path": app_exe().display().to_string(),
         "type": "stdio",
         "allowed_origins": [format!("chrome-extension://{EXTENSION_ID}/")],

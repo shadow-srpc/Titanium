@@ -238,7 +238,7 @@ object Notifications {
         )
         return NotificationCompat.Builder(context, MESSAGE_CHANNEL)
             .setSmallIcon(R.drawable.ic_stat_battery)
-            .setContentTitle("PowerGuard message")
+            .setContentTitle("Titanium Guard message")
             .setContentText(text.lineSequence().firstOrNull()?.take(120) ?: file)
             .setStyle(NotificationCompat.BigTextStyle().bigText(text.take(800)))
             .setDefaults(0)

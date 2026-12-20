@@ -3,9 +3,9 @@
 // window puts the message on screen, and a short beep says it is there.
 
 const params = new URLSearchParams(location.search);
-const title = params.get("title") || "PowerGuard";
+const title = params.get("title") || "Titanium Guard";
 const message = params.get("message") || "";
-const kind = params.get("kind") || "PowerGuard";
+const kind = params.get("kind") || "Titanium Guard";
 
 // The same look as the popup: dyslexia text, high contrast and reduced motion.
 const systemReduced =

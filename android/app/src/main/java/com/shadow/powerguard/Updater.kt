@@ -267,7 +267,7 @@ object Updater {
         }
         val name = json.optString("name")
             .takeUnless { it.isBlank() || it == "null" }
-            ?: "PowerGuard $tag"
+            ?: "Titanium Guard $tag"
         val notes = json.optString("body").takeUnless { it == "null" } ?: ""
         return Release(
             tag = tag,
@@ -326,7 +326,7 @@ object Updater {
             return null
         }
         val safeTag = release.tag.trim().removePrefix("v").replace(Regex("[^A-Za-z0-9._-]"), "_")
-        val file = File(dir, "PowerGuard-$safeTag.apk")
+        val file = File(dir, "TitaniumGuard-$safeTag.apk")
         if (file.isFile && file.length() > 0 && (release.sizeBytes <= 0L || file.length() == release.sizeBytes)) {
             lastDownloaded = file
             return file
@@ -399,7 +399,7 @@ object Updater {
                 ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             )
         } catch (e: Exception) {
-            lastError = "Open Android settings, Apps, PowerGuard, Install unknown apps."
+            lastError = "Open Android settings, Apps, Titanium Guard, Install unknown apps."
         }
     }
 
@@ -410,7 +410,7 @@ object Updater {
             return false
         }
         if (!canInstall(context)) {
-            lastError = "Allow PowerGuard to install unknown apps, then press Install to continue."
+            lastError = "Allow Titanium Guard to install unknown apps, then press Install to continue."
             openInstallSettings(context)
             return false
         }

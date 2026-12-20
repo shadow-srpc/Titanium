@@ -418,7 +418,7 @@ fn demo() {
     let progress = progress_file(&script);
     let text = "@echo off\r\n\
          > \"%~dp0progress.txt\" echo 5\r\n\
-         >> \"%~dp0progress.txt\" echo Waiting for PowerGuard to close...\r\n\
+         >> \"%~dp0progress.txt\" echo Waiting for Titanium Guard to close...\r\n\
          ping -n 2 127.0.0.1\r\n\
          > \"%~dp0progress.txt\" echo 25\r\n\
          >> \"%~dp0progress.txt\" echo Backing up data for the current version\r\n\
@@ -433,7 +433,7 @@ fn demo() {
          >> \"%~dp0progress.txt\" echo Starting the new version\r\n\
          ping -n 2 127.0.0.1\r\n\
          > \"%~dp0progress.txt\" echo 100\r\n\
-         >> \"%~dp0progress.txt\" echo Done. PowerGuard is open again.\r\n\
+         >> \"%~dp0progress.txt\" echo Done. Titanium Guard is open again.\r\n\
          exit /b 0\r\n";
     if std::fs::write(&script, text).is_ok() {
         if let Some(child) = start_script(&script) {
@@ -585,7 +585,7 @@ fn wait_for_request(request: &Path) -> bool {
 /// shows what is happening. `--local` installs the build beside the helper
 /// instead, which is how a local build reaches the installed copy.
 fn manual(local_build: bool) {
-    log("updater: started by hand, so it looks for a PowerGuard update");
+    log("updater: started by hand, so it looks for a Titanium Guard update");
     let staging = brand::data_root().join("update");
     let script = staging.join("apply-update.cmd");
     if script.is_file() {
@@ -668,8 +668,8 @@ fn manual(local_build: bool) {
                         app.display()
                     ));
                 } else {
-                    log("updater: PowerGuard did not pick up the update request");
-                    message("PowerGuard did not pick up the update request. Close PowerGuard, then run updater.exe again.");
+                    log("updater: Titanium Guard did not pick up the update request");
+                    message("Titanium Guard did not pick up the update request. Close Titanium Guard, then run updater.exe again.");
                 }
                 return;
             }
@@ -683,7 +683,7 @@ fn manual(local_build: bool) {
         }
     }
     message(
-        "PowerGuard was not found beside updater.exe. Open PowerGuard and use Install now in Settings, Updates.",
+        "Titanium Guard was not found beside updater.exe. Open Titanium Guard and use Install now in Settings, Updates.",
     );
 }
 
@@ -698,7 +698,7 @@ fn install_local(local: &Path, installed: &Path) {
         if relaunch_as_admin() {
             return;
         }
-        message("Administrator rights are needed to replace the installed PowerGuard. The update did not start.");
+        message("Administrator rights are needed to replace the installed Titanium Guard. The update did not start.");
         return;
     }
     let staging = brand::data_root().join("update");
@@ -713,7 +713,7 @@ fn install_local(local: &Path, installed: &Path) {
         "@echo off\r\n\
          setlocal\r\n\
          > \"%~dp0progress.txt\" echo 5\r\n\
-         >> \"%~dp0progress.txt\" echo Waiting for PowerGuard to close...\r\n\
+         >> \"%~dp0progress.txt\" echo Waiting for Titanium Guard to close...\r\n\
          taskkill /IM \"{exe}\" >nul 2>&1\r\n\
          set /a tries=0\r\n\
          :wait\r\n\
@@ -729,18 +729,18 @@ fn install_local(local: &Path, installed: &Path) {
          goto wait\r\n\
          :copy\r\n\
          > \"%~dp0progress.txt\" echo 55\r\n\
-         >> \"%~dp0progress.txt\" echo Replacing PowerGuard.exe...\r\n\
+         >> \"%~dp0progress.txt\" echo Replacing Titanium Guard...\r\n\
          copy /Y \"{local}\" \"{installed}\" >nul\r\n\
          if errorlevel 1 goto failed\r\n\
          > \"%~dp0progress.txt\" echo 95\r\n\
          >> \"%~dp0progress.txt\" echo Starting the new version...\r\n\
          start \"\" \"{installed}\"\r\n\
          > \"%~dp0progress.txt\" echo 100\r\n\
-         >> \"%~dp0progress.txt\" echo Done. PowerGuard is open again.\r\n\
+         >> \"%~dp0progress.txt\" echo Done. Titanium Guard is open again.\r\n\
          exit /b 0\r\n\
          :failed\r\n\
          > \"%~dp0progress.txt\" echo 100\r\n\
-         >> \"%~dp0progress.txt\" echo The file could not be replaced. Is PowerGuard still open?\r\n\
+         >> \"%~dp0progress.txt\" echo The file could not be replaced. Is Titanium Guard still open?\r\n\
          start \"\" \"{installed}\"\r\n\
          exit /b 1\r\n",
         exe = brand::EXE,
@@ -1486,9 +1486,9 @@ mod window {
                     if done_at.is_none() {
                         done_at = Some(Instant::now());
                         let last_step = if failed {
-                            "The update stopped. PowerGuard is open again."
+                            "The update stopped. Titanium Guard is open again."
                         } else {
-                            "Done. PowerGuard is open again."
+                            "Done. Titanium Guard is open again."
                         };
                         *SHOWN.lock().unwrap() = (100, last_step.to_string());
                     }

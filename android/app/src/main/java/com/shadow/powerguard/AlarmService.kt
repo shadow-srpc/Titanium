@@ -61,7 +61,7 @@ class AlarmService : Service() {
         val text = template
             .replace("{headline}", kind.headline)
             .replace("{percent}", pct)
-        return if (kind == AlertKind.UPDATE) "PowerGuard update available. $text" else text
+        return if (kind == AlertKind.UPDATE) "Titanium Guard update available. $text" else text
     }
 
     private fun batteryPercent(): Int? {
