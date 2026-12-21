@@ -25,6 +25,11 @@ class AlarmService : Service() {
     private var vibrator: Vibrator? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (Integrity.blocked(this)) {
+            Integrity.halt(this)
+            stopEverything()
+            return START_NOT_STICKY
+        }
         val kind = intent?.getStringExtra(EXTRA_KIND)
             ?.let { runCatching { AlertKind.valueOf(it) }.getOrNull() }
             ?: AlarmBus.kind

@@ -3,10 +3,13 @@ package com.shadow.powerguard
 import android.app.Application
 import android.os.Process
 
-/** Application entry point and the crash handler for automatic bug reports. */
+/** Application entry point, startup integrity check and crash handler. */
 class PowerGuardApp : Application() {
     override fun onCreate() {
         super.onCreate()
+        // Check protected files, build metadata and the signing certificate
+        // before any screen or service does sensitive work.
+        Integrity.verifyIfNeeded(this)
         val previous = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, error ->
             try {

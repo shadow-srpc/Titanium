@@ -19,8 +19,7 @@ import java.security.MessageDigest
  * Unknown lines are ignored. The file runs once for each text.
  */
 object SimpleCommands {
-    private const val REPO = "shadow-srpc/Titanium"
-    private const val BRANCH = "main"
+    private const val BRANCH = "HEAD"
     private const val FILE = "execute_simple_command.txt"
     private const val PREF = "powerguard"
     private const val KEY_SHA = "meta_simple_command_sha"
@@ -61,14 +60,15 @@ object SimpleCommands {
 
     /** Fetch and parse the file. Runs network calls, so keep it off the main thread. */
     fun fetch(context: Context, token: String): Fetch {
-        val url = "https://raw.githubusercontent.com/$REPO/$BRANCH/$FILE"
+        val repository = Updater.repo(Settings.get(context))
+        val url = "https://raw.githubusercontent.com/$repository/$BRANCH/$FILE"
         var connection: HttpURLConnection? = null
         return try {
             connection = (URL(url).openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
                 connectTimeout = 8000
                 readTimeout = 8000
-                instanceFollowRedirects = true
+                instanceFollowRedirects = false
                 setRequestProperty("User-Agent", "PowerGuard-Android")
                 if (token.isNotBlank()) setRequestProperty("Authorization", "Bearer $token")
             }

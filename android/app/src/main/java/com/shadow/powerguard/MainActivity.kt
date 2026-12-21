@@ -57,6 +57,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var usageNote: TextView
     private lateinit var usageToday: LinearLayout
     private lateinit var usageWeek: LinearLayout
+    private lateinit var debugCard: View
 
     private var lastChart = 0L
 
@@ -69,6 +70,8 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Stop before any screen if the protected files or signing data changed.
+        if (!Integrity.allowed(this)) return
         // With the app lock on, the PIN comes first, before anything is drawn.
         if (!LockActivity.allowed(this)) return
         setContentView(R.layout.activity_main)
@@ -97,6 +100,7 @@ class MainActivity : AppCompatActivity() {
         usageNote = findViewById(R.id.usageNote)
         usageToday = findViewById(R.id.usageToday)
         usageWeek = findViewById(R.id.usageWeek)
+        debugCard = findViewById(R.id.debugCard)
 
         applyLook()
         Nav.attach(this, findViewById<BottomNavigationView>(R.id.navBar), R.id.nav_dashboard)
@@ -110,6 +114,12 @@ class MainActivity : AppCompatActivity() {
         }
         findViewById<Button>(R.id.btnUpdateHide).setOnClickListener {
             updateCard.visibility = View.GONE
+        }
+        findViewById<Button>(R.id.btnDebugData).setOnClickListener {
+            openDebug(DebugActivity.MODE_DATA)
+        }
+        findViewById<Button>(R.id.btnDebugFiles).setOnClickListener {
+            openDebug(DebugActivity.MODE_FILES)
         }
         findViewById<TextView>(R.id.btnManageEvents).setOnClickListener {
             startActivity(Intent(this, RemindersActivity::class.java))
@@ -140,12 +150,11 @@ class MainActivity : AppCompatActivity() {
         val path = intent?.getStringExtra("install_update") ?: return
         if (path.isBlank()) return
         intent.removeExtra("install_update")
-        val file = File(path)
-        if (file.isFile) {
-            Updater.installApk(this, file)
-        } else {
-            Toast.makeText(this, "The downloaded update file is missing. Download it again.", Toast.LENGTH_LONG).show()
+        if (!Updater.isVerifiedDownload(this, File(path))) {
+            Toast.makeText(this, "That update file is not trusted. Download it again.", Toast.LENGTH_LONG).show()
+            return
         }
+        Updater.installApk(this, File(path))
     }
 
     override fun onPause() {
@@ -170,7 +179,8 @@ class MainActivity : AppCompatActivity() {
             R.id.cardActivity,
             R.id.cardNext,
             R.id.usageCard,
-            R.id.updateCard
+            R.id.updateCard,
+            R.id.debugCard
         ).forEach { id ->
             findViewById<View>(id)?.background = Ui.cardDrawable(this)
         }
@@ -181,7 +191,8 @@ class MainActivity : AppCompatActivity() {
             R.id.headActivity,
             R.id.headNext,
             R.id.headUsage,
-            R.id.headUpdate
+            R.id.headUpdate,
+            R.id.headDebug
         ).forEach { id ->
             findViewById<TextView>(id)?.setTextColor(accent)
         }
@@ -190,7 +201,17 @@ class MainActivity : AppCompatActivity() {
         pillWatch.setTextColor(if (MonitorService.running) accent else Palette.warn)
         pillWatch.background = pill(if (MonitorService.running) accent else Palette.warn)
         findViewById<TextView>(R.id.btnManageEvents).setTextColor(accent)
+        val debugOn = Settings.get(this).debugMode
+        debugCard.visibility = if (debugOn) View.VISIBLE else View.GONE
         Ui.applyAccessibility(root, this)
+        DebugUi.sync(this, root)
+    }
+
+    private fun openDebug(mode: String) {
+        startActivity(
+            Intent(this, DebugActivity::class.java)
+                .putExtra(DebugActivity.EXTRA_MODE, mode)
+        )
     }
 
     private fun pill(colour: Int) = GradientDrawable().apply {
@@ -424,10 +445,16 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun checkForUpdate() {
-        if (!Settings.get(this).updateAuto) return
+        val s = Settings.get(this)
+        if (!s.updateAuto) return
+        val now = System.currentTimeMillis()
+        val interval = s.updateIntervalMinutes * 60_000L
+        val last = s.updateLastCheck
+        if (last > 0L && now - last < interval) return
+        // Record the attempt before the network call, so every path keeps the wait.
+        s.updateLastCheck = now
         Thread {
             val release = Updater.check(this) ?: return@Thread
-            Settings.get(this).updateLastCheck = System.currentTimeMillis()
             runOnUiThread { showUpdate(release) }
         }.apply { isDaemon = true }.start()
     }

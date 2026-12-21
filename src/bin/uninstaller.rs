@@ -5,6 +5,9 @@
 #[path = "../brand.rs"]
 mod brand;
 
+#[path = "../github_public.rs"]
+mod github_public;
+
 #[path = "../shell.rs"]
 mod shell;
 

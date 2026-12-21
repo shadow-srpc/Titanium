@@ -70,7 +70,7 @@ A key with no modifier is not accepted.
 
 PowerGuard updates from GitHub releases. It checks the release tag and the file hash. A release can be signed, so a stolen GitHub account cannot change a signed update.
 
-The installer and updater may ask for administrator rights to write to `C:\Program Files`. A copy that runs as administrator can install without a prompt, but that also gives the app more power. Turn on **Always run as administrator** only if you need it.
+The installer and updater may ask for administrator rights to write to `C:\Program Files`. A copy that runs as administrator can install without a prompt, but that also gives the app more power. Turn on **Always run as administrator** only if you need it. **Use the Titanium system manager** adds a small restricted SYSTEM component instead of running the whole app as SYSTEM. The manager opens Guard as the signed-in user in the tray and accepts only fixed `PING` and `UPDATE` requests on a local pipe. Updates use the pinned repository, protected ProgramData staging and verified release files. Normal accounts keep read-only access to Program Files and ProgramData manager files. Use it only on a trusted PC, and turn it off if you do not need it.
 
 ## Bug reports and suggestions
 

@@ -19,6 +19,7 @@ class LockActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (!Integrity.allowed(this)) return
         if (!Vault.isLockOn(this) || !Vault.isLocked(this)) {
             openApp()
             return
@@ -40,7 +41,7 @@ class LockActivity : AppCompatActivity() {
         if (Vault.unlock(this, pin)) {
             openApp()
         } else {
-            error.text = "That PIN is not right."
+            error.text = Vault.lastError.ifBlank { "That PIN is not right." }
             field.setText("")
         }
     }

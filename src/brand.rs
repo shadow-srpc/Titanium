@@ -33,6 +33,8 @@ pub const CALCULATOR_DIR: &str = "Titanium Calculator";
 pub const CALCULATOR_EXE: &str = "TitaniumCalculator.exe";
 pub const PLAYER_DIR: &str = "Titanium Player";
 pub const PLAYER_EXE: &str = "TitaniumPlayer.exe";
+pub const PACK_DIR: &str = "Titanium Pack";
+pub const PACK_EXE: &str = "TitaniumPack.exe";
 pub const PHOTOS_DIR: &str = "Titanium Photos";
 pub const PHOTOS_EXE: &str = "TitaniumPhotos.exe";
 /// The name Guard used before the Titanium rename.
@@ -46,6 +48,23 @@ pub const APP_ID: &str = env!("PG_BRAND_APP_ID");
 pub const REPO: &str = env!("PG_BRAND_REPO");
 /// Windows logon task used by tamper protection.
 pub const TASK: &str = env!("PG_BRAND_TASK");
+/// Boot task that starts the restricted system manager for the pre-sign-in option.
+pub fn system_task_name() -> String {
+    format!("{} System", NAME)
+}
+
+/// Local named pipe that the user app uses to ask the SYSTEM manager for a
+/// fixed set of privileged actions.
+pub fn system_manager_pipe() -> String {
+    format!(r"\\.\pipe\{}-manager", slug())
+}
+
+/// The restricted UPDATE request to that pipe.
+pub const MANAGER_UPDATE_REQUEST: &str = "UPDATE";
+/// The safe connectivity check. It changes nothing.
+pub const MANAGER_PING_REQUEST: &str = "PING";
+/// The expected reply to PING.
+pub const MANAGER_PONG: &str = "PONG";
 /// Registry key under `...\CurrentVersion\Uninstall\`.
 pub const KEY: &str = env!("PG_BRAND_KEY");
 /// Earlier brand names whose settings should be carried over (comma separated).
@@ -72,7 +91,11 @@ pub fn slug() -> String {
 
 /// `%APPDATA%`, the per-user roaming folder.
 pub fn roaming() -> PathBuf {
-    dirs::config_dir().unwrap_or_else(|| PathBuf::from("."))
+    std::env::var_os("APPDATA")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(dirs::config_dir)
+        .unwrap_or_else(|| PathBuf::from("."))
 }
 
 /// `C:\Program Files\Titanium Apps` (this is a 64-bit build): the shared
@@ -245,6 +268,14 @@ pub fn data_root() -> PathBuf {
 /// Settings, history and events live together in `data`.
 pub fn data_dir() -> PathBuf {
     data_root().join("data")
+}
+
+/// Shared machine-wide data, such as the system task marker and log.
+pub fn machine_data_root() -> PathBuf {
+    let base = std::env::var_os("ProgramData")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+    base.join(SUITE)
 }
 
 /// Folder name for a version's data backup: 0.40.0 becomes 0-40-0.

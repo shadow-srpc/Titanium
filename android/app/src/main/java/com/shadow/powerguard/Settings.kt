@@ -13,12 +13,13 @@ import org.json.JSONArray
  * active profile's prefix. Profile names and a few app-wide flags stay shared.
  */
 class Settings private constructor(context: Context) {
+    private val appContext: Context = context.applicationContext
     private val sp: SharedPreferences =
-        context.applicationContext.getSharedPreferences("powerguard", Context.MODE_PRIVATE)
+        appContext.getSharedPreferences("powerguard", Context.MODE_PRIVATE)
 
     private val metaKeys = setOf(
         "profiles_json", "active_profile", "per_profile", "lock_all_profiles",
-        "simple_mode", "update_last_check", "messages_last_check"
+        "simple_mode", "debug_mode", "update_last_check", "messages_last_check"
     )
 
     private fun key(name: String): String =
@@ -39,6 +40,26 @@ class Settings private constructor(context: Context) {
 
     private fun putFloat(name: String, value: Float) =
         sp.edit().putFloat(key(name), value).apply()
+
+    /** Read a credential, decrypting Keystore-wrapped values and upgrading old plain text. */
+    private fun readSecret(name: String): String {
+        val stored = sp.getString(key(name), "") ?: ""
+        if (stored.startsWith(DeviceKeystore.SECRET_PREFIX)) {
+            return DeviceKeystore.openSecret(stored) ?: ""
+        }
+        if (stored.isNotBlank()) {
+            val sealed = DeviceKeystore.sealSecret(stored)
+            if (sealed != null) sp.edit().putString(key(name), sealed).apply()
+        }
+        return stored.trim()
+    }
+
+    /** Write a credential through Android Keystore when it is available. */
+    private fun writeSecret(name: String, value: String) {
+        val clean = value.trim()
+        val stored = if (clean.isEmpty()) "" else DeviceKeystore.sealSecret(clean) ?: clean
+        sp.edit().putString(key(name), stored).apply()
+    }
 
     // ---- profiles and app-wide flags
 
@@ -80,6 +101,11 @@ class Settings private constructor(context: Context) {
     var simpleMode: Boolean
         get() = sp.getBoolean("simple_mode", false)
         set(value) = sp.edit().putBoolean("simple_mode", value).apply()
+
+    /** Show the red DEBUG MODE banner and allow the raw data viewer. */
+    var debugMode: Boolean
+        get() = sp.getBoolean("debug_mode", false)
+        set(value) = sp.edit().putBoolean("debug_mode", value).apply()
 
     fun addProfile(name: String): Int {
         val clean = name.trim().ifBlank { "Profile" }
@@ -485,8 +511,8 @@ class Settings private constructor(context: Context) {
         set(v) = putBool("webhook_on", v)
 
     var webhookUrls: String
-        get() = sp.getString(key("webhook_urls"), "") ?: ""
-        set(v) = putString("webhook_urls", v)
+        get() = readSecret("webhook_urls")
+        set(v) = writeSecret("webhook_urls", v)
 
     // ---- look
     /** "blue" (default), "dark", "light", "black" or "custom". */
@@ -550,8 +576,8 @@ class Settings private constructor(context: Context) {
 
     /** Client-side GitHub token for dev beta releases. Never built into the app. */
     var githubToken: String
-        get() = sp.getString(key("github_token"), "") ?: ""
-        set(v) = putString("github_token", v.trim())
+        get() = readSecret("github_token")
+        set(v) = writeSecret("github_token", v.trim())
 
     /** GitHub repository for updates, as owner/repo or a full GitHub link. */
     var updateRepo: String
@@ -595,8 +621,8 @@ class Settings private constructor(context: Context) {
         set(v) = putBool("update_alarm", v)
 
     var updateIntervalMinutes: Int
-        get() = sp.getInt(key("update_interval_minutes"), 60)
-        set(v) = putInt("update_interval_minutes", v.coerceIn(30, 1440))
+        get() = sp.getInt(key("update_interval_minutes"), 60).coerceIn(60, 1440)
+        set(v) = putInt("update_interval_minutes", v.coerceIn(60, 1440))
 
     /** Send a bug report automatically when the app crashes. */
     var autoReportBugs: Boolean

@@ -7,6 +7,9 @@
 #[path = "../brand.rs"]
 mod brand;
 
+#[path = "../github_public.rs"]
+mod github_public;
+
 #[path = "../shell.rs"]
 mod shell;
 
@@ -29,6 +32,8 @@ const LINE: Color32 = Color32::from_rgb(42, 60, 84);
 const CONTROL: Color32 = Color32::from_rgb(28, 44, 64);
 const HOVER: Color32 = Color32::from_rgb(36, 56, 80);
 const OK: Color32 = Color32::from_rgb(74, 222, 128);
+const RED: Color32 = Color32::from_rgb(248, 113, 113);
+const SELECTED: Color32 = Color32::from_rgb(27, 45, 68);
 const INK: Color32 = Color32::from_rgb(12, 18, 28);
 
 #[derive(Clone, Copy)]
@@ -88,6 +93,15 @@ const APPS: &[AppDef] = &[
         description: "Views photos, JPG, PNG, SVG, GIF and more.",
         shortcut: Some(brand::PHOTOS_DIR),
     },
+    AppDef {
+        id: "pack",
+        name: "Titanium Pack",
+        dir: Some(brand::PACK_DIR),
+        exe: brand::PACK_EXE,
+        assets: &["TitaniumPack.exe", "Titanium Pack.exe"],
+        description: "Extracts and creates ZIP, TAR, GZIP and BZIP2 archives, with ZIP passwords.",
+        shortcut: Some(brand::PACK_DIR),
+    },
 ];
 
 fn suite_dir() -> PathBuf {
@@ -105,14 +119,479 @@ fn is_installed(app: &AppDef) -> bool {
     app_path(app).is_file()
 }
 
+static MANAGER_AGENT_RUNNING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(windows)]
+fn manager_wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(windows)]
+fn manager_system32(name: &str) -> PathBuf {
+    let root = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    root.join("System32").join(name)
+}
+
+#[cfg(windows)]
+fn manager_log(line: &str) {
+    use std::io::Write;
+    let dir = brand::machine_data_root().join("logs");
+    if fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    if let Ok(mut file) = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("system-manager.log"))
+    {
+        let _ = writeln!(file, "{line}");
+    }
+}
+
+/// Lock the machine data folder to SYSTEM and Administrators. A standard user
+/// must not be able to replace the manager's staging files or marker.
+#[cfg(windows)]
+fn manager_lock_down(root: &Path) {
+    let _ = fs::create_dir_all(root);
+    let icacls = manager_system32("icacls.exe");
+    let _ = Command::new(&icacls)
+        .arg(root)
+        .args(["/reset", "/T", "/C"])
+        .output();
+    let _ = Command::new(&icacls)
+        .arg(root)
+        .args([
+            "/inheritance:r",
+            "/grant:r",
+            "*S-1-5-18:(OI)(CI)F",
+            "*S-1-5-32-544:(OI)(CI)F",
+            "*S-1-5-32-545:(OI)(CI)RX",
+            "/T",
+            "/C",
+        ])
+        .output();
+}
+
+#[cfg(windows)]
+fn manager_token_sid(token: windows_sys::Win32::Foundation::HANDLE) -> Option<String> {
+    use std::ffi::c_void;
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows_sys::Win32::Security::{GetTokenInformation, TokenUser};
+    unsafe {
+        let mut needed = 0u32;
+        GetTokenInformation(token, TokenUser, null_mut(), 0, &mut needed);
+        if needed == 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; needed as usize];
+        if GetTokenInformation(
+            token,
+            TokenUser,
+            buf.as_mut_ptr() as *mut c_void,
+            needed,
+            &mut needed,
+        ) == 0
+        {
+            return None;
+        }
+        let sid = *(buf.as_ptr() as *const *mut c_void);
+        let mut wide: *mut u16 = null_mut();
+        if ConvertSidToStringSidW(sid, &mut wide) == 0 || wide.is_null() {
+            return None;
+        }
+        let mut len = 0usize;
+        while *wide.add(len) != 0 {
+            len += 1;
+        }
+        let text = String::from_utf16_lossy(std::slice::from_raw_parts(wide, len));
+        LocalFree(wide as *mut c_void);
+        Some(text)
+    }
+}
+
+#[cfg(windows)]
+fn manager_process_sid() -> Option<String> {
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    unsafe {
+        let mut token = null_mut();
+        if OpenProcessToken(GetCurrentProcess(), 0x0008, &mut token) == 0 {
+            return None;
+        }
+        let sid = manager_token_sid(token);
+        CloseHandle(token);
+        sid
+    }
+}
+
+/// Start Titanium Guard as the signed-in user in their own desktop. This is the
+/// only process the manager opens for the user, and it runs with the user's
+/// own token and settings, already hidden in the tray.
+#[cfg(windows)]
+fn manager_launch_guard(session: u32, exe: &Path) -> Result<u32, String> {
+    use std::ffi::c_void;
+    use std::mem::{size_of, zeroed};
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError};
+    use windows_sys::Win32::Security::{
+        DuplicateTokenEx, SecurityImpersonation, TokenPrimary, TOKEN_ALL_ACCESS,
+    };
+    use windows_sys::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
+    use windows_sys::Win32::System::RemoteDesktop::WTSQueryUserToken;
+    use windows_sys::Win32::System::Threading::{
+        CreateProcessAsUserW, CREATE_UNICODE_ENVIRONMENT, PROCESS_INFORMATION, STARTUPINFOW,
+    };
+    unsafe {
+        let mut user_token = null_mut();
+        if WTSQueryUserToken(session, &mut user_token) == 0 {
+            return Err(format!("no signed-in user token (error {})", GetLastError()));
+        }
+        let mut env: *mut c_void = null_mut();
+        if CreateEnvironmentBlock(&mut env, user_token, 0) == 0 {
+            let err = GetLastError();
+            CloseHandle(user_token);
+            return Err(format!("could not read the user environment (error {err})"));
+        }
+        let result = (|| -> Result<u32, String> {
+            let mut primary = null_mut();
+            if DuplicateTokenEx(
+                user_token,
+                TOKEN_ALL_ACCESS,
+                null(),
+                SecurityImpersonation,
+                TokenPrimary,
+                &mut primary,
+            ) == 0
+            {
+                let err = GetLastError();
+                return Err(format!("could not copy the user token (error {err})"));
+            }
+            let app = manager_wide(&exe.to_string_lossy());
+            let command = format!("\"{}\" --background --managed", exe.display());
+            let mut cmd = manager_wide(&command);
+            let desktop = manager_wide("winsta0\\default");
+            let current = exe
+                .parent()
+                .map(|dir| manager_wide(&dir.to_string_lossy()));
+            let mut startup: STARTUPINFOW = zeroed();
+            startup.cb = size_of::<STARTUPINFOW>() as u32;
+            startup.lpDesktop = desktop.as_ptr() as *mut u16;
+            let mut info: PROCESS_INFORMATION = zeroed();
+            let created = CreateProcessAsUserW(
+                primary,
+                app.as_ptr(),
+                cmd.as_mut_ptr(),
+                null(),
+                null(),
+                0,
+                CREATE_UNICODE_ENVIRONMENT,
+                env as *const c_void,
+                current.as_ref().map(|p| p.as_ptr()).unwrap_or(null()),
+                &startup,
+                &mut info,
+            );
+            if created == 0 {
+                let err = GetLastError();
+                CloseHandle(primary);
+                return Err(format!("could not start Guard in session {session} (error {err})"));
+            }
+            let pid = info.dwProcessId;
+            CloseHandle(info.hThread);
+            CloseHandle(info.hProcess);
+            CloseHandle(primary);
+            Ok(pid)
+        })();
+        DestroyEnvironmentBlock(env as *const c_void);
+        CloseHandle(user_token);
+        result
+    }
+}
+
+#[cfg(windows)]
+fn manager_copy_agent_and_run() -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    let guard = brand::machine_install_dir().join(brand::EXE);
+    if !guard.is_file() {
+        return Err("Titanium Guard is not installed".to_string());
+    }
+    let agent_dir = brand::machine_data_root().join("Manager");
+    fs::create_dir_all(&agent_dir).map_err(|e| format!("cannot make the agent folder: {e}"))?;
+    manager_lock_down(&brand::machine_data_root());
+    let agent = agent_dir.join("agent.exe");
+    fs::copy(&guard, &agent).map_err(|e| format!("cannot copy the update agent: {e}"))?;
+    let mut child = Command::new(&agent)
+        .arg("--system-update-agent")
+        .creation_flags(0x0800_0000)
+        .spawn()
+        .map_err(|e| format!("cannot start the update agent: {e}"))?;
+    thread::spawn(move || {
+        let _ = child.wait();
+        MANAGER_AGENT_RUNNING.store(false, std::sync::atomic::Ordering::SeqCst);
+    });
+    Ok(())
+}
+
+/// True only when the pipe client is the machine-installed Titanium Guard.
+/// Another script or program cannot ask the SYSTEM manager to do anything.
+#[cfg(windows)]
+fn manager_caller_is_guard(pipe: windows_sys::Win32::Foundation::HANDLE) -> bool {
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId;
+    use windows_sys::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW};
+    unsafe {
+        let mut pid = 0u32;
+        if GetNamedPipeClientProcessId(pipe, &mut pid) == 0 || pid == 0 {
+            return false;
+        }
+        let process = OpenProcess(0x1000, 0, pid);
+        if process.is_null() {
+            return false;
+        }
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(process, 0, buf.as_mut_ptr(), &mut len);
+        CloseHandle(process);
+        if ok == 0 {
+            return false;
+        }
+        let caller = PathBuf::from(String::from_utf16_lossy(&buf[..len as usize]));
+        let guard = brand::machine_install_dir().join(brand::EXE);
+        match (caller.canonicalize(), guard.canonicalize()) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+/// The fixed local pipe. Only PING and UPDATE are accepted, and only from the
+/// machine-installed Titanium Guard. No paths, URLs, scripts or settings come
+/// from the caller.
+#[cfg(windows)]
+fn manager_serve_pipe() {
+    use std::ffi::c_void;
+    use std::ptr::null_mut;
+    use std::sync::atomic::Ordering;
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError};
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    };
+    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FlushFileBuffers, ReadFile, WriteFile, PIPE_ACCESS_DUPLEX,
+    };
+    use windows_sys::Win32::System::Pipes::{
+        ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
+        PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+    };
+    let pipe_name = manager_wide(&brand::system_manager_pipe());
+    let sddl = manager_wide("D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;IU)");
+    let mut sd: *mut c_void = null_mut();
+    let ok = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            SDDL_REVISION_1 as u32,
+            &mut sd,
+            null_mut(),
+        )
+    } != 0;
+    if !ok {
+        manager_log("manager: could not build the pipe security settings");
+        return;
+    }
+    let mut sa = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd,
+        bInheritHandle: 0,
+    };
+    loop {
+        let pipe = unsafe {
+            CreateNamedPipeW(
+                pipe_name.as_ptr(),
+                PIPE_ACCESS_DUPLEX,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                PIPE_UNLIMITED_INSTANCES,
+                4096,
+                1024,
+                0,
+                &mut sa,
+            )
+        };
+        if pipe == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
+            thread::sleep(Duration::from_secs(1));
+            continue;
+        }
+        let connected = unsafe { ConnectNamedPipe(pipe, null_mut()) } != 0
+            || unsafe { GetLastError() } == 535;
+        if !connected {
+            unsafe { CloseHandle(pipe) };
+            continue;
+        }
+        let mut buf = [0u8; 256];
+        let mut got = 0u32;
+        let read_ok = unsafe {
+            ReadFile(
+                pipe,
+                buf.as_mut_ptr(),
+                (buf.len() - 1) as u32,
+                &mut got,
+                null_mut(),
+            )
+        } != 0;
+        let request = if read_ok {
+            String::from_utf8_lossy(&buf[..got as usize]).trim().to_string()
+        } else {
+            String::new()
+        };
+        if !manager_caller_is_guard(pipe) {
+            manager_log("manager: refused a request from an untrusted process");
+            let bytes = b"ERR DENIED";
+            let mut sent = 0u32;
+            unsafe {
+                WriteFile(pipe, bytes.as_ptr(), bytes.len() as u32, &mut sent, null_mut());
+                FlushFileBuffers(pipe);
+                DisconnectNamedPipe(pipe);
+                CloseHandle(pipe);
+            }
+            continue;
+        }
+        let reply = match request.as_str() {
+            r if r == brand::MANAGER_PING_REQUEST => {
+                format!("{} {}", brand::MANAGER_PONG, VERSION)
+            }
+            r if r == brand::MANAGER_UPDATE_REQUEST => {
+                if MANAGER_AGENT_RUNNING.swap(true, Ordering::SeqCst) {
+                    "OK BUSY".to_string()
+                } else {
+                    match manager_copy_agent_and_run() {
+                        Ok(()) => {
+                            manager_log("manager: update request accepted");
+                            "OK UPDATE".to_string()
+                        }
+                        Err(e) => {
+                            MANAGER_AGENT_RUNNING.store(false, Ordering::SeqCst);
+                            manager_log(&format!("manager: could not start the update agent: {e}"));
+                            "ERR UPDATE".to_string()
+                        }
+                    }
+                }
+            }
+            _ => "ERR UNKNOWN".to_string(),
+        };
+        let bytes = reply.as_bytes();
+        let mut sent = 0u32;
+        unsafe {
+            WriteFile(
+                pipe,
+                bytes.as_ptr(),
+                bytes.len() as u32,
+                &mut sent,
+                null_mut(),
+            );
+            FlushFileBuffers(pipe);
+            DisconnectNamedPipe(pipe);
+            CloseHandle(pipe);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn system_manager() {
+    use std::collections::HashSet;
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::RemoteDesktop::{WTSGetActiveConsoleSessionId, WTSQueryUserToken};
+    if manager_process_sid().as_deref() != Some("S-1-5-18") {
+        manager_log("manager stopped: this mode must run as SYSTEM");
+        return;
+    }
+    let expected = brand::machine_install_dir().join(brand::MANAGER_EXE);
+    let current = std::env::current_exe().ok();
+    let trusted = match (expected.canonicalize(), current.and_then(|p| p.canonicalize().ok())) {
+        (Ok(a), Some(b)) => a == b && a.is_file(),
+        _ => false,
+    };
+    if !trusted {
+        manager_log("manager stopped: it must run from the machine-wide install folder");
+        return;
+    }
+    manager_lock_down(&brand::machine_data_root());
+    // Also repair the install folder ACL in case an older build granted a
+    // standard user Modify access there.
+    manager_lock_down(&brand::machine_install_dir());
+    let marker = brand::machine_data_root().join("system-task.txt");
+    if !marker.is_file() {
+        let _ = fs::write(&marker, "1");
+    }
+    manager_log("manager started");
+    thread::spawn(manager_serve_pipe);
+    let guard = brand::machine_install_dir().join(brand::EXE);
+    let mut launched: HashSet<String> = HashSet::new();
+    loop {
+        if !marker.is_file() {
+            manager_log("manager stopped: the system task was turned off");
+            return;
+        }
+        let session = unsafe { WTSGetActiveConsoleSessionId() };
+        if session == u32::MAX || session == 0 {
+            launched.clear();
+            thread::sleep(Duration::from_secs(1));
+            continue;
+        }
+        let mut token = null_mut();
+        if unsafe { WTSQueryUserToken(session, &mut token) } == 0 || token.is_null() {
+            launched.clear();
+            thread::sleep(Duration::from_secs(1));
+            continue;
+        }
+        let sid = manager_token_sid(token);
+        unsafe { CloseHandle(token) };
+        let Some(sid) = sid else {
+            thread::sleep(Duration::from_secs(1));
+            continue;
+        };
+        let key = format!("{session}:{sid}");
+        if !launched.contains(&key) {
+            thread::sleep(Duration::from_millis(1500));
+            match manager_launch_guard(session, &guard) {
+                Ok(pid) => {
+                    launched.insert(key);
+                    manager_log(&format!(
+                        "started {} as the signed-in user in session {session} (pid {pid})",
+                        brand::NAME
+                    ));
+                }
+                Err(e) => {
+                    manager_log(&format!("could not start Guard: {e}"));
+                    thread::sleep(Duration::from_secs(5));
+                }
+            }
+        }
+        thread::sleep(Duration::from_secs(1));
+    }
+}
+
+#[cfg(not(windows))]
+fn system_manager() {}
+
 fn main() -> eframe::Result<()> {
+    if std::env::args().any(|a| a == "--system-manager") {
+        system_manager();
+        return Ok(());
+    }
     // Check for updates as the manager opens, unless started with --no-check.
     let auto_check = !std::env::args().any(|a| a == "--no-check");
     let title = "Titanium".to_string();
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(title.clone())
-        .with_inner_size([600.0, 660.0])
-        .with_min_inner_size([520.0, 520.0]);
+        .with_inner_size([720.0, 780.0])
+        .with_min_inner_size([600.0, 560.0]);
     if let Some(icon) = app_icon() {
         viewport = viewport.with_icon(icon);
     }
@@ -228,6 +707,25 @@ fn normal_button(text: &str) -> egui::Button<'static> {
         .min_size(egui::vec2(76.0, 32.0))
 }
 
+fn danger_button(text: &str) -> egui::Button<'static> {
+    egui::Button::new(RichText::new(text.to_owned()).size(12.5).strong().color(Color32::WHITE))
+        .fill(Color32::from_rgb(127, 29, 29))
+        .stroke(Stroke::new(1.0_f32, RED))
+        .rounding(egui::Rounding::same(6.0))
+        .min_size(egui::vec2(76.0, 32.0))
+}
+
+fn badge(ui: &mut egui::Ui, text: &str, colour: Color32) {
+    egui::Frame::none()
+        .fill(BG)
+        .stroke(Stroke::new(1.0_f32, colour))
+        .rounding(egui::Rounding::same(10.0))
+        .inner_margin(egui::Margin::symmetric(8.0, 3.0))
+        .show(ui, |ui| {
+            ui.label(RichText::new(text).size(11.0).strong().color(colour));
+        });
+}
+
 #[derive(Clone)]
 struct Asset {
     name: String,
@@ -276,68 +774,32 @@ fn is_newer(remote: &str, local: &str) -> bool {
 }
 
 fn fetch_latest() -> Result<ReleaseInfo, String> {
-    let url = format!(
-        "https://api.github.com/repos/{}/releases?per_page=30",
-        brand::REPO
-    );
-    let resp = ureq::get(&url)
-        .set("User-Agent", &format!("{}-manager", brand::NAME))
-        .set("Accept", "application/vnd.github+json")
-        .call()
-        .map_err(|e| match e {
-            ureq::Error::Status(c, _) => format!("GitHub returned HTTP {c}."),
-            ureq::Error::Transport(t) => format!("Network error: {t}"),
-        })?;
-    let json: serde_json::Value = resp
-        .into_json()
-        .map_err(|e| format!("cannot read the GitHub answer: {e}"))?;
-    let list = json
-        .as_array()
-        .ok_or("GitHub did not return a release list")?;
+    let ua = format!("{}-manager", brand::NAME);
+    let token = std::env::var("GITHUB_TOKEN").ok();
     let allow_beta = VERSION.contains('-');
-    let mut best: Option<ReleaseInfo> = None;
-    for item in list {
-        if item["draft"].as_bool().unwrap_or(false) {
+    let tags = github_public::tags_for_channel(brand::REPO, allow_beta, &ua, token.as_deref())?;
+    let mut best: Option<String> = None;
+    for tag in tags {
+        if !allow_beta && tag.trim_start_matches(['v', 'V']).contains('-') {
             continue;
         }
-        let Some(tag) = item["tag_name"].as_str() else {
-            continue;
-        };
-        let prerelease = item["prerelease"].as_bool().unwrap_or(false)
-            || tag.trim_start_matches(['v', 'V']).contains('-');
-        if prerelease && !allow_beta {
-            continue;
-        }
-        let mut assets = Vec::new();
-        if let Some(items) = item["assets"].as_array() {
-            for asset in items {
-                let Some(name) = asset["name"].as_str() else {
-                    continue;
-                };
-                let url = asset["browser_download_url"]
-                    .as_str()
-                    .or_else(|| asset["url"].as_str())
-                    .unwrap_or("");
-                if !url.is_empty() {
-                    assets.push(Asset {
-                        name: name.to_string(),
-                        url: url.to_string(),
-                    });
-                }
-            }
-        }
-        let take = match &best {
-            None => true,
-            Some(current) => is_newer(tag, &current.tag),
-        };
-        if take {
-            best = Some(ReleaseInfo {
-                tag: tag.to_string(),
-                assets,
-            });
+        if best.as_ref().map_or(true, |current| is_newer(&tag, current)) {
+            best = Some(tag);
         }
     }
-    best.ok_or_else(|| "GitHub has no published release.".to_string())
+    let tag = best.ok_or_else(|| "GitHub has no published release.".to_string())?;
+    let release = github_public::release_for_tag(brand::REPO, &tag, &ua, token.as_deref())?;
+    Ok(ReleaseInfo {
+        tag,
+        assets: release
+            .assets
+            .into_iter()
+            .map(|a| Asset {
+                name: a.name,
+                url: a.url,
+            })
+            .collect(),
+    })
 }
 
 fn download_asset(asset: &Asset, dest: &Path) -> Result<(), String> {
@@ -375,16 +837,16 @@ fn remember_version(dir: &Path) -> Result<(), String> {
         .map_err(|e| format!("cannot write the version file: {e}"))
 }
 
-fn install_or_update(app: &AppDef) -> Result<String, String> {
-    let release = fetch_latest()?;
-    let asset = release
-        .assets
-        .iter()
-        .find(|a| {
-            app.assets
-                .iter()
-                .any(|want| a.name.eq_ignore_ascii_case(want))
-        })
+fn release_asset_for<'a>(release: &'a ReleaseInfo, app: &AppDef) -> Option<&'a Asset> {
+    release.assets.iter().find(|a| {
+        app.assets
+            .iter()
+            .any(|want| a.name.eq_ignore_ascii_case(want) || github_public::same_asset(&a.name, want))
+    })
+}
+
+fn install_with_release(app: &AppDef, release: &ReleaseInfo) -> Result<String, String> {
+    let asset = release_asset_for(release, app)
         .ok_or_else(|| format!("release {} has no {} file", release.tag, app.assets[0]))?;
     let dest = app_path(app);
     if app.id != "guard" {
@@ -414,7 +876,12 @@ fn install_or_update(app: &AppDef) -> Result<String, String> {
     ))
 }
 
-fn check_updates() -> Result<String, String> {
+fn install_or_update(app: &AppDef) -> Result<String, String> {
+    let release = fetch_latest()?;
+    install_with_release(app, &release)
+}
+
+fn check_updates() -> Result<(String, String), String> {
     let release = fetch_latest()?;
     let tag = release.tag.clone();
     let newer = is_newer(&release.tag, VERSION);
@@ -425,19 +892,96 @@ fn check_updates() -> Result<String, String> {
         }
     }
     if newer {
-        Ok(format!(
-            "Update {} is available. Press Update on an app to install it.",
-            tag
+        Ok((
+            format!(
+                "Update {} is available. Press Update on an app, or select installed apps and press Update selected.",
+                tag
+            ),
+            tag,
         ))
     } else if installed_count == 0 {
-        Ok(format!("Latest release is {tag}. No apps are installed yet."))
+        Ok((
+            format!("Latest release is {tag}. No apps are installed yet."),
+            tag,
+        ))
     } else {
-        Ok(format!("All installed apps are up to date (v{VERSION})."))
+        Ok((
+            format!("All installed apps are up to date (v{VERSION})."),
+            tag,
+        ))
+    }
+}
+
+#[derive(Clone, Copy)]
+enum BatchOp {
+    Install(AppDef),
+    Uninstall(AppDef),
+}
+
+impl BatchOp {
+    fn app(self) -> AppDef {
+        match self {
+            BatchOp::Install(app) | BatchOp::Uninstall(app) => app,
+        }
+    }
+}
+
+fn run_batch(
+    ops: Vec<BatchOp>,
+    tx: &mpsc::Sender<Msg>,
+    ctx: &egui::Context,
+) -> Result<String, String> {
+    let needs_release = ops.iter().any(|op| matches!(op, BatchOp::Install(_)));
+    let release = if needs_release {
+        let release = fetch_latest()?;
+        let _ = tx.send(Msg::Latest(release.tag.clone()));
+        Some(release)
+    } else {
+        None
+    };
+    let total = ops.len();
+    let mut done = 0usize;
+    let mut failed: Vec<String> = Vec::new();
+    for (index, op) in ops.iter().enumerate() {
+        let app = op.app();
+        let verb = match op {
+            BatchOp::Install(_) => "Installing",
+            BatchOp::Uninstall(_) => "Removing",
+        };
+        let _ = tx.send(Msg::Status(format!(
+            "{verb} {} ({}/{})...",
+            app.name,
+            index + 1,
+            total
+        )));
+        ctx.request_repaint();
+        let result = match op {
+            BatchOp::Install(app) => match release.as_ref() {
+                Some(release) => install_with_release(app, release),
+                None => Err("No release was loaded.".to_string()),
+            },
+            BatchOp::Uninstall(app) => uninstall_app(app),
+        };
+        match result {
+            Ok(_) => done += 1,
+            Err(e) => failed.push(format!("{}: {e}", app.name)),
+        }
+    }
+    if failed.is_empty() {
+        Ok(format!("Finished {done} of {total} selected app actions."))
+    } else if done == 0 {
+        Err(failed.join("; "))
+    } else {
+        Ok(format!(
+            "Finished {done} of {total}. Some failed: {}",
+            failed.join("; ")
+        ))
     }
 }
 
 enum Msg {
     Status(String),
+    Latest(String),
     Done(Result<String, String>),
 }
 
@@ -446,15 +990,20 @@ enum Job {
     Install(AppDef),
     Uninstall(AppDef),
     Open(AppDef),
+    Batch(Vec<BatchOp>),
 }
 
 struct ManagerApp {
     status: String,
+    status_error: bool,
     busy: bool,
     rx: Option<Receiver<Msg>>,
     icon: Option<egui::TextureHandle>,
     ctx: egui::Context,
     auto_check: bool,
+    selected: Vec<bool>,
+    filter: String,
+    latest: Option<String>,
 }
 
 impl ManagerApp {
@@ -462,11 +1011,15 @@ impl ManagerApp {
         let icon = icon_texture(&ctx);
         Self {
             status: format!("Titanium app manager - v{VERSION}"),
+            status_error: false,
             busy: false,
             rx: None,
             icon,
             ctx,
             auto_check,
+            selected: vec![false; APPS.len()],
+            filter: String::new(),
+            latest: None,
         }
     }
 
@@ -477,16 +1030,24 @@ impl ManagerApp {
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
         self.busy = true;
+        self.status_error = false;
         let ctx = self.ctx.clone();
         self.status = match &job {
             Job::Check => "Checking GitHub for updates...".to_string(),
             Job::Install(app) => format!("Installing {}...", app.name),
             Job::Uninstall(app) => format!("Removing {}...", app.name),
             Job::Open(app) => format!("Opening {}...", app.name),
+            Job::Batch(ops) => format!("Working on {} selected app actions...", ops.len()),
         };
         thread::spawn(move || {
             let result = match job {
-                Job::Check => check_updates(),
+                Job::Check => match check_updates() {
+                    Ok((message, tag)) => {
+                        let _ = tx.send(Msg::Latest(tag));
+                        Ok(message)
+                    }
+                    Err(e) => Err(e),
+                },
                 Job::Install(app) => {
                     let _ = tx.send(Msg::Status(format!("Downloading {}...", app.name)));
                     ctx.request_repaint();
@@ -494,6 +1055,7 @@ impl ManagerApp {
                 }
                 Job::Uninstall(app) => uninstall_app(&app),
                 Job::Open(app) => open_app(&app),
+                Job::Batch(ops) => run_batch(ops, &tx, &ctx),
             };
             let _ = tx.send(Msg::Done(result));
             ctx.request_repaint();
@@ -505,7 +1067,11 @@ impl ManagerApp {
         if let Some(rx) = &self.rx {
             while let Ok(msg) = rx.try_recv() {
                 match msg {
-                    Msg::Status(text) => self.status = text,
+                    Msg::Status(text) => {
+                        self.status = text;
+                        self.status_error = false;
+                    }
+                    Msg::Latest(tag) => self.latest = Some(tag),
                     Msg::Done(result) => finished = Some(result),
                 }
             }
@@ -513,6 +1079,7 @@ impl ManagerApp {
         if let Some(result) = finished {
             self.rx = None;
             self.busy = false;
+            self.status_error = result.is_err();
             self.status = match result {
                 Ok(text) => text,
                 Err(e) => format!("Could not finish: {e}"),
@@ -574,7 +1141,44 @@ impl eframe::App for ManagerApp {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
 
+        let busy = self.busy;
+        let status = self.status.clone();
+        let status_error = self.status_error;
+        let latest = self.latest.clone();
+        let update_ready = latest
+            .as_ref()
+            .map_or(false, |tag| is_newer(tag, VERSION));
+        let installed: Vec<bool> = APPS.iter().map(is_installed).collect();
+        let installed_count = installed.iter().filter(|v| **v).count();
+        let selected_count = self.selected.iter().filter(|v| **v).count();
+        let all_selected = !APPS.is_empty() && self.selected.iter().all(|v| *v);
+        let filter = self.filter.trim().to_ascii_lowercase();
+        let visible: Vec<usize> = APPS
+            .iter()
+            .enumerate()
+            .filter(|(_, app)| {
+                filter.is_empty()
+                    || app.name.to_ascii_lowercase().contains(&filter)
+                    || app.description.to_ascii_lowercase().contains(&filter)
+            })
+            .map(|(i, _)| i)
+            .collect();
+        let install_targets: Vec<usize> = APPS
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| self.selected[*i] && !installed[*i])
+            .map(|(i, _)| i)
+            .collect();
+        let update_targets: Vec<usize> = APPS
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| self.selected[*i] && installed[*i])
+            .map(|(i, _)| i)
+            .collect();
+        let uninstall_targets = update_targets.clone();
+
         let mut action: Option<(usize, &'static str)> = None;
+        let mut batch: Option<Vec<BatchOp>> = None;
         egui::CentralPanel::default()
             .frame(egui::Frame::none().fill(BG).inner_margin(18.0))
             .show(ctx, |ui| {
@@ -601,7 +1205,7 @@ impl eframe::App for ManagerApp {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         }
                         if ui
-                            .add_enabled(!self.busy, accent_button("Check for updates"))
+                            .add_enabled(!busy, accent_button("Check for updates"))
                             .on_hover_text("Ask GitHub for the latest release of every app")
                             .clicked()
                         {
@@ -610,110 +1214,281 @@ impl eframe::App for ManagerApp {
                     });
                 });
                 ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    badge(ui, &format!("{installed_count} installed"), OK);
+                    if selected_count > 0 {
+                        badge(ui, &format!("{selected_count} selected"), ACCENT);
+                    } else {
+                        badge(ui, "0 selected", MUTED);
+                    }
+                    if let Some(tag) = &latest {
+                        if update_ready {
+                            badge(ui, &format!("Update {tag} available"), ACCENT);
+                        } else {
+                            badge(ui, &format!("Latest {tag}"), MUTED);
+                        }
+                    }
+                });
+                ui.add_space(8.0);
+                egui::Frame::none()
+                    .fill(CARD)
+                    .rounding(egui::Rounding::same(8.0))
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        if status_error { RED } else { LINE },
+                    ))
+                    .inner_margin(egui::Margin::symmetric(12.0, 7.0))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(&status)
+                                .size(12.0)
+                                .color(if status_error { RED } else { MUTED }),
+                        );
+                    });
+                ui.add_space(8.0);
+
                 egui::Frame::none()
                     .fill(CARD)
                     .rounding(egui::Rounding::same(8.0))
                     .stroke(Stroke::new(1.0_f32, LINE))
-                    .inner_margin(egui::Margin::symmetric(12.0, 7.0))
+                    .inner_margin(egui::Margin::symmetric(12.0, 10.0))
                     .show(ui, |ui| {
-                        ui.label(RichText::new(&self.status).size(12.0).color(MUTED));
+                        ui.horizontal_wrapped(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.filter)
+                                    .hint_text("Search apps...")
+                                    .desired_width(210.0),
+                            );
+                            if ui
+                                .add_enabled(!all_selected, normal_button("Select all"))
+                                .clicked()
+                            {
+                                for selected in &mut self.selected {
+                                    *selected = true;
+                                }
+                            }
+                            if ui
+                                .add_enabled(selected_count > 0, normal_button("Clear selection"))
+                                .clicked()
+                            {
+                                for selected in &mut self.selected {
+                                    *selected = false;
+                                }
+                            }
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} of {} selected",
+                                    selected_count,
+                                    APPS.len()
+                                ))
+                                .size(11.5)
+                                .color(if selected_count > 0 { ACCENT } else { MUTED }),
+                            );
+                        });
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .add_enabled(
+                                    !busy && !install_targets.is_empty(),
+                                    accent_button(&format!(
+                                        "Install selected ({})",
+                                        install_targets.len()
+                                    )),
+                                )
+                                .on_hover_text("Install every selected app that is not installed yet")
+                                .clicked()
+                            {
+                                batch = Some(
+                                    install_targets
+                                        .iter()
+                                        .map(|i| BatchOp::Install(APPS[*i]))
+                                        .collect(),
+                                );
+                            }
+                            if ui
+                                .add_enabled(
+                                    !busy && !update_targets.is_empty(),
+                                    normal_button(&format!(
+                                        "Update selected ({})",
+                                        update_targets.len()
+                                    )),
+                                )
+                                .on_hover_text("Download every selected installed app again")
+                                .clicked()
+                            {
+                                batch = Some(
+                                    update_targets
+                                        .iter()
+                                        .map(|i| BatchOp::Install(APPS[*i]))
+                                        .collect(),
+                                );
+                            }
+                            if ui
+                                .add_enabled(
+                                    !busy && !uninstall_targets.is_empty(),
+                                    danger_button(&format!(
+                                        "Uninstall selected ({})",
+                                        uninstall_targets.len()
+                                    )),
+                                )
+                                .on_hover_text("Remove every selected installed app")
+                                .clicked()
+                            {
+                                let mut ops: Vec<BatchOp> = uninstall_targets
+                                    .iter()
+                                    .map(|i| BatchOp::Uninstall(APPS[*i]))
+                                    .collect();
+                                // Guard opens the full uninstaller, so do it last.
+                                ops.sort_by_key(|op| {
+                                    matches!(op, BatchOp::Uninstall(app) if app.id == "guard")
+                                });
+                                batch = Some(ops);
+                            }
+                        });
+                        ui.label(
+                            RichText::new("Tick apps below, then use a selected action. Actions run one at a time.")
+                                .size(10.5)
+                                .color(MUTED),
+                        );
                     });
                 ui.add_space(10.0);
 
                 egui::ScrollArea::vertical()
-                    .id_source("titanium_apps_scroll")
+                    .id_salt("titanium_apps_scroll")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                for (i, app) in APPS.iter().enumerate() {
-                    egui::Frame::none()
-                        .fill(CARD)
-                        .rounding(egui::Rounding::same(10.0))
-                        .stroke(Stroke::new(1.0_f32, LINE))
-                        .inner_margin(egui::Margin::symmetric(14.0, 12.0))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.vertical(|ui| {
-                                    ui.label(
-                                        RichText::new(app.name).size(16.0).strong(),
-                                    );
-                                    ui.label(
-                                        RichText::new(app.description)
-                                            .size(12.0)
-                                            .color(MUTED),
-                                    );
-                                });
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        let installed = is_installed(app);
-                                        if installed {
-                                            if ui
-                                                .add_enabled(!self.busy, normal_button("Uninstall"))
-                                                .clicked()
-                                            {
-                                                action = Some((i, "uninstall"));
-                                            }
-                                            if ui
-                                                .add_enabled(!self.busy, normal_button("Update"))
-                                                .on_hover_text("Download this app again from the latest release")
-                                                .clicked()
-                                            {
-                                                action = Some((i, "update"));
-                                            }
-                                            if ui
-                                                .add_enabled(!self.busy, accent_button("Open"))
-                                                .clicked()
-                                            {
-                                                action = Some((i, "open"));
-                                            }
-                                        } else if ui
-                                            .add_enabled(!self.busy, accent_button("Install"))
-                                            .clicked()
-                                        {
-                                            action = Some((i, "install"));
+                        if visible.is_empty() {
+                            ui.label(RichText::new("No apps match your search.").color(MUTED));
+                        }
+                        for &i in &visible {
+                            let app = &APPS[i];
+                            let is_selected = self.selected[i];
+                            let is_installed_now = installed[i];
+                            let frame_fill = if is_selected { SELECTED } else { CARD };
+                            let frame_stroke = if is_selected {
+                                Stroke::new(1.5_f32, ACCENT)
+                            } else {
+                                Stroke::new(1.0_f32, LINE)
+                            };
+                            egui::Frame::none()
+                                .fill(frame_fill)
+                                .rounding(egui::Rounding::same(10.0))
+                                .stroke(frame_stroke)
+                                .inner_margin(egui::Margin::symmetric(12.0, 10.0))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.checkbox(&mut self.selected[i], "");
+                                        let short = app
+                                            .name
+                                            .strip_prefix("Titanium ")
+                                            .unwrap_or(app.name);
+                                        let initial = short
+                                            .chars()
+                                            .next()
+                                            .unwrap_or('T')
+                                            .to_string();
+                                        egui::Frame::none()
+                                            .fill(CONTROL)
+                                            .stroke(Stroke::new(1.0_f32, LINE))
+                                            .rounding(egui::Rounding::same(10.0))
+                                            .inner_margin(egui::Margin::symmetric(11.0, 8.0))
+                                            .show(ui, |ui| {
+                                                ui.label(
+                                                    RichText::new(initial)
+                                                        .size(18.0)
+                                                        .strong()
+                                                        .color(ACCENT),
+                                                );
+                                            });
+                                        ui.vertical(|ui| {
+                                            ui.label(RichText::new(app.name).size(16.0).strong());
+                                            ui.label(
+                                                RichText::new(app.description)
+                                                    .size(12.0)
+                                                    .color(MUTED),
+                                            );
+                                        });
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if is_installed_now {
+                                                    if ui
+                                                        .add_enabled(!busy, normal_button("Uninstall"))
+                                                        .clicked()
+                                                    {
+                                                        action = Some((i, "uninstall"));
+                                                    }
+                                                    if ui
+                                                        .add_enabled(!busy, normal_button("Update"))
+                                                        .on_hover_text("Download this app again from the latest release")
+                                                        .clicked()
+                                                    {
+                                                        action = Some((i, "update"));
+                                                    }
+                                                    if ui
+                                                        .add_enabled(!busy, accent_button("Open"))
+                                                        .clicked()
+                                                    {
+                                                        action = Some((i, "open"));
+                                                    }
+                                                } else if ui
+                                                    .add_enabled(!busy, accent_button("Install"))
+                                                    .clicked()
+                                                {
+                                                    action = Some((i, "install"));
+                                                }
+                                            },
+                                        );
+                                    });
+                                    ui.add_space(4.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        badge(
+                                            ui,
+                                            if is_installed_now {
+                                                "Installed"
+                                            } else {
+                                                "Not installed"
+                                            },
+                                            if is_installed_now { OK } else { MUTED },
+                                        );
+                                        if is_installed_now && update_ready {
+                                            badge(ui, "Update available", ACCENT);
                                         }
-                                    },
-                                );
-                            });
-                            ui.add_space(4.0);
-                            ui.horizontal(|ui| {
-                                let installed = is_installed(app);
-                                let colour = if installed { OK } else { MUTED };
-                                ui.label(
-                                    RichText::new(if installed {
-                                        "Installed"
-                                    } else {
-                                        "Not installed"
-                                    })
-                                    .size(11.5)
-                                    .strong()
-                                    .color(colour),
-                                );
-                                ui.label(
-                                    RichText::new(format!(
-                                        "Folder: {}",
-                                        app_path(app).display()
-                                    ))
-                                    .size(10.5)
-                                    .color(MUTED),
-                                );
-                            });
-                        });
-                    ui.add_space(8.0);
-                }
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Folder: {}",
+                                                app_path(app).display()
+                                            ))
+                                            .size(10.5)
+                                            .color(MUTED),
+                                        );
+                                    });
+                                });
+                            ui.add_space(8.0);
+                        }
                     });
                 ui.add_space(2.0);
-                ui.label(
-                    RichText::new(format!(
-                        "Suite folder: {}",
-                        suite_dir().display()
-                    ))
-                    .size(11.0)
-                    .color(MUTED),
-                );
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("Suite folder: {}", suite_dir().display()))
+                            .size(11.0)
+                            .color(MUTED),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!("Showing {}", visible.len()))
+                                .size(11.0)
+                                .color(MUTED),
+                        );
+                    });
+                });
             });
 
-        if let Some((index, what)) = action {
+        if let Some(ops) = batch {
+            if !ops.is_empty() {
+                self.start(Job::Batch(ops));
+            }
+        } else if let Some((index, what)) = action {
             match what {
                 "check" => self.start(Job::Check),
                 "install" | "update" => self.start(Job::Install(APPS[index])),

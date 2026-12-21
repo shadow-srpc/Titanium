@@ -2,6 +2,7 @@ package com.shadow.powerguard
 
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings as AndroidSettings
@@ -11,6 +12,7 @@ import org.json.JSONObject
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
+import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.time.OffsetDateTime
 import java.util.Date
@@ -35,7 +37,8 @@ object Updater {
         val publishedAt: Long,
         val sizeBytes: Long,
         val prerelease: Boolean,
-        val draft: Boolean = false
+        val draft: Boolean = false,
+        val apkSha256: String = ""
     )
 
     data class InstalledVersion(val version: String, val tag: String, val installedAt: Long)
@@ -106,7 +109,7 @@ object Updater {
         if (settings.updateDevBeta) settings.githubToken.trim() else ""
 
     /** Turn the typed repository link into owner/repo, or use the default. */
-    private fun repo(settings: Settings): String {
+    fun repo(settings: Settings): String {
         var text = settings.updateRepo.trim().trimEnd('/')
         for (prefix in listOf(
             "https://github.com/",
@@ -130,31 +133,278 @@ object Updater {
         return DEFAULT_REPO
     }
 
-    private fun api(settings: Settings, suffix: String): String =
-        "https://api.github.com/repos/${repo(settings)}/releases$suffix"
+    /** True when a tag or name carries a standalone dev marker, not words such as device or developer. */
+    fun isDevTag(tag: String, name: String): Boolean {
+        val token = Regex("(?i)^dev\\d*$")
+        fun hasDev(text: String): Boolean =
+            text.split(Regex("[^A-Za-z0-9]+")).any { it.isNotBlank() && token.matches(it) }
+        return hasDev(tag) || hasDev(name)
+    }
 
-    private fun headers(connection: HttpURLConnection, token: String) {
-        connection.setRequestProperty("Accept", "application/vnd.github+json")
+    private fun headers(connection: HttpURLConnection, token: String, accept: String) {
+        connection.setRequestProperty("Accept", accept)
         connection.setRequestProperty("User-Agent", "PowerGuard-Android")
         if (token.isNotBlank()) connection.setRequestProperty("Authorization", "Bearer $token")
     }
 
-    private data class Reply(val code: Int, val body: String)
+    private data class Reply(val code: Int, val body: String, val location: String = "")
 
-    private fun get(url: String, token: String): Reply {
+    private class FetchError(message: String, val rateLimited: Boolean = false) : Exception(message)
+
+    private fun get(url: String, token: String, accept: String): Reply {
         val connection = (URL(url).openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
             connectTimeout = 8000
             readTimeout = 8000
-            instanceFollowRedirects = true
-            headers(this, token)
+            instanceFollowRedirects = false
+            headers(this, token, accept)
         }
         return try {
             val code = connection.responseCode
+            val location = connection.getHeaderField("Location") ?: ""
             val stream = if (code in 200..299) connection.inputStream else connection.errorStream
-            Reply(code, stream?.bufferedReader()?.use { it.readText() } ?: "")
+            Reply(code, stream?.bufferedReader()?.use { it.readText() } ?: "", location)
         } finally {
             connection.disconnect()
+        }
+    }
+
+    private fun failCode(code: Int, token: String): Nothing {
+        when (code) {
+            401 -> throw FetchError("GitHub rejected the request. Check the token in Settings, Updates, and that the repository is public.")
+            403, 429 -> throw FetchError(
+                if (token.isBlank()) {
+                    "GitHub asked for a pause: the hourly check limit is full. Add a token for dev beta updates, or wait a while."
+                } else {
+                    "GitHub asked for a pause or refused the token. Check the token, or wait a while."
+                },
+                rateLimited = true
+            )
+            404 -> throw FetchError("GitHub has no published release for this app, or the repository is private. A dev beta token may be needed.")
+            else -> throw FetchError("GitHub answered with HTTP $code.")
+        }
+    }
+
+    private fun decodeEntities(text: String): String {
+        if ('&' !in text) return text
+        val out = StringBuilder(text.length)
+        var i = 0
+        while (i < text.length) {
+            val c = text[i]
+            if (c == '&') {
+                val end = text.indexOf(';', i)
+                if (end in (i + 1)..(i + 10)) {
+                    val entity = text.substring(i + 1, end)
+                    val replacement: String? = when (entity) {
+                        "amp" -> "&"
+                        "lt" -> "<"
+                        "gt" -> ">"
+                        "quot" -> "\""
+                        "apos" -> "'"
+                        "nbsp" -> " "
+                        "hellip" -> "..."
+                        "mdash", "ndash" -> "-"
+                        else -> {
+                            val code = when {
+                                entity.startsWith("#x", true) -> entity.substring(2).toIntOrNull(16)
+                                entity.startsWith("#") -> entity.substring(1).toIntOrNull()
+                                else -> null
+                            }
+                            if (code != null && code in 0..0x10FFFF) String(Character.toChars(code)) else null
+                        }
+                    }
+                    if (replacement != null) {
+                        out.append(replacement)
+                        i = end + 1
+                        continue
+                    }
+                }
+            }
+            out.append(c)
+            i += 1
+        }
+        return out.toString()
+    }
+
+    private fun htmlToText(html: String): String {
+        var text = decodeEntities(html)
+        for ((from, to) in listOf(
+            "<h1>" to "# ", "</h1>" to "\n\n",
+            "<h2>" to "## ", "</h2>" to "\n\n",
+            "<h3>" to "### ", "</h3>" to "\n\n",
+            "<li>" to "- ", "</li>" to "\n",
+            "</p>" to "\n\n", "<br>" to "\n", "<br/>" to "\n", "<br />" to "\n",
+            "<strong>" to "**", "</strong>" to "**",
+            "<b>" to "**", "</b>" to "**",
+            "<em>" to "*", "</em>" to "*",
+            "<i>" to "*", "</i>" to "*",
+            "<code>" to "`", "</code>" to "`"
+        )) {
+            text = text.replace(from, to)
+        }
+        val out = StringBuilder(text.length)
+        var inTag = false
+        for (ch in text) {
+            when (ch) {
+                '<' -> inTag = true
+                '>' -> inTag = false
+                else -> if (!inTag) out.append(ch)
+            }
+        }
+        return out.toString().lines().joinToString("\n") { it.trim() }.trim()
+    }
+
+    private fun fieldAfter(block: String, open: String, close: String): String {
+        val start = block.indexOf(open)
+        if (start < 0) return ""
+        val rest = block.substring(start)
+        val tagEnd = rest.indexOf('>')
+        if (tagEnd < 0) return ""
+        val after = rest.substring(tagEnd + 1)
+        val end = after.indexOf(close)
+        return (if (end < 0) after else after.substring(0, end)).trim()
+    }
+
+    private data class FeedRelease(
+        val tag: String,
+        val name: String,
+        val notes: String,
+        val publishedAt: Long,
+        val prerelease: Boolean
+    )
+
+    /** The tag `/releases/latest` redirects to. It is a github.com page, not an API call. */
+    private fun latestTag(settings: Settings, token: String): String {
+        val url = "https://github.com/${repo(settings)}/releases/latest"
+        val reply = get(url, token, "text/html,application/atom+xml")
+        if (reply.code in 300..399) {
+            val raw = reply.location.substringAfter("/releases/tag/", "")
+            val tag = decodeEntities(
+                raw.substringBefore('?').substringBefore('#').trim('/').replace("%20", " ")
+            )
+            if (tag.isBlank()) throw FetchError("GitHub did not redirect to a release tag.")
+            return tag
+        }
+        if (reply.code != 200) failCode(reply.code, token)
+        val fromBody = reply.body.substringAfter("/releases/tag/", "")
+            .substringBefore('"').substringBefore('<').substringBefore('?').trim('/')
+            .replace("%20", " ")
+        if (fromBody.isNotBlank()) return decodeEntities(fromBody)
+        throw FetchError("GitHub did not redirect to a release tag.")
+    }
+
+    /** Every release in the public Atom feed, newest first. No API quota is used. */
+    private fun feedReleases(settings: Settings, token: String): List<FeedRelease> {
+        val url = "https://github.com/${repo(settings)}/releases.atom"
+        val reply = get(url, token, "application/atom+xml")
+        if (reply.code != 200) failCode(reply.code, token)
+        val out = mutableListOf<FeedRelease>()
+        for (block in reply.body.split("<entry>").drop(1)) {
+            val entry = block.substringBefore("</entry>")
+            val pos = entry.indexOf("releases/tag/")
+            if (pos < 0) continue
+            val rawTag = entry.substring(pos + "releases/tag/".length)
+                .substringBefore('"').substringBefore('<').substringBefore('?').substringBefore('#').trim()
+            if (rawTag.isBlank()) continue
+            val tag = decodeEntities(rawTag)
+            val title = decodeEntities(fieldAfter(entry, "<title>", "</title>")).trim()
+            val updated = decodeEntities(fieldAfter(entry, "<updated>", "</updated>")).trim()
+            val content = fieldAfter(entry, "<content", "</content>")
+            out.add(
+                FeedRelease(
+                    tag = tag,
+                    name = if (title.isBlank()) "Titanium Guard $tag" else title,
+                    notes = htmlToText(content),
+                    publishedAt = publishedAt(updated),
+                    prerelease = tag.trim().removePrefix("v").removePrefix("V").contains('-')
+                )
+            )
+        }
+        if (out.isEmpty()) {
+            throw FetchError("GitHub has no published release with a version tag for that repository. Publish one.")
+        }
+        return out
+    }
+
+    private data class PublicAsset(val name: String, val url: String, val sha256: String)
+
+    /** File links from the public expanded assets page for one tag. */
+    private fun expandedAssets(settings: Settings, tag: String, token: String): List<PublicAsset> {
+        val url = "https://github.com/${repo(settings)}/releases/expanded_assets/$tag"
+        val reply = get(url, token, "text/html,application/atom+xml")
+        if (reply.code != 200) failCode(reply.code, token)
+        val out = mutableListOf<PublicAsset>()
+        val body = reply.body
+        var from = 0
+        while (true) {
+            val pos = body.indexOf("/releases/download/", from)
+            if (pos < 0) break
+            val before = body.substring(0, pos)
+            val dq = before.lastIndexOf('"')
+            val sq = before.lastIndexOf('\'')
+            val quoteAt = maxOf(dq, sq)
+            if (quoteAt < 0) { from = pos + 1; continue }
+            val quote = body[quoteAt]
+            val hrefEnd = body.indexOf(quote, pos)
+            if (hrefEnd < 0) break
+            val href = decodeEntities(body.substring(quoteAt + 1, hrefEnd))
+            from = hrefEnd + 1
+            val after = href.substringAfter("/releases/download/", "")
+            val hrefTag = after.substringBefore('/')
+            val file = after.substringAfter('/', "").substringBefore('?').substringBefore('#').replace("%20", " ")
+            if (!hrefTag.equals(tag, true) || file.isBlank()) continue
+            if (out.any { it.name.equals(file, true) }) continue
+            val full = if (href.startsWith("http://") || href.startsWith("https://")) href
+                else "https://github.com/${href.trimStart('/')}"
+            val rowStart = body.lastIndexOf("<li", pos).let { if (it < 0) pos else it }
+            val rowEnd = body.indexOf("</li>", hrefEnd).let { if (it < 0) minOf(body.length, hrefEnd + 1500) else it }
+            val row = body.substring(rowStart, rowEnd)
+            val digest = Regex("sha256:([0-9a-fA-F]{64})", RegexOption.IGNORE_CASE)
+                .find(row)?.groupValues?.get(1)?.lowercase(Locale.US) ?: ""
+            out.add(PublicAsset(file, full, digest))
+        }
+        return out
+    }
+
+    private fun releaseFromPublic(
+        settings: Settings,
+        tag: String,
+        token: String,
+        feed: List<FeedRelease>? = null
+    ): Release? {
+        val list = feed ?: feedReleases(settings, token)
+        val entry = list.firstOrNull { it.tag.equals(tag, true) }
+        val assets = expandedAssets(settings, tag, token)
+        val apk = assets.firstOrNull { it.name.endsWith(".apk", true) }
+        if (entry == null && apk == null) return null
+        val cleanTag = entry?.tag ?: tag
+        return Release(
+            tag = cleanTag,
+            name = entry?.name ?: "Titanium Guard $cleanTag",
+            page = "https://github.com/${repo(settings)}/releases/tag/$cleanTag",
+            apk = apk?.url ?: "",
+            notes = entry?.notes ?: "",
+            publishedAt = entry?.publishedAt ?: 0L,
+            sizeBytes = 0L,
+            prerelease = entry?.prerelease
+                ?: cleanTag.trim().removePrefix("v").removePrefix("V").contains('-'),
+            draft = false,
+            apkSha256 = apk?.sha256 ?: ""
+        )
+    }
+
+    private fun normalChannelHints(feed: List<FeedRelease>, current: String) {
+        var newerBeta = false
+        var newerDev = false
+        for (entry in feed) {
+            if (!newer(entry.tag, current)) continue
+            if (entry.prerelease) newerBeta = true
+            if (isDevTag(entry.tag, entry.name)) newerDev = true
+        }
+        lastError = when {
+            newerDev -> "A newer dev beta is available. Turn on Download dev beta updates in Settings, Updates."
+            newerBeta -> "A newer beta is available. Turn on Include beta and pre-release updates in Settings, Updates."
+            else -> ""
         }
     }
 
@@ -177,114 +427,71 @@ object Updater {
         val includeBeta = settings.updatePrerelease || dev
         val token = tokenFor(settings)
         return try {
-            val reply = get(api(settings, "?per_page=100"), token)
-            when (reply.code) {
-                200 -> {
-                    val list = JSONArray(reply.body)
-                    var anyAllowed = false
-                    var newerBeta = false
-                    var newerDev = false
-                    var best: Release? = null
-                    for (i in 0 until list.length()) {
-                        val json = list.optJSONObject(i) ?: continue
-                        val draft = json.optBoolean("draft", false)
-                        if (draft && !(dev && token.isNotBlank())) continue
-                        val release = releaseFrom(json) ?: continue
-                        val devTag = release.draft ||
-                            release.tag.contains("dev", ignoreCase = true) ||
-                            release.name.contains("dev", ignoreCase = true)
-                        if (release.prerelease && !includeBeta) {
-                            if (newer(release.tag, current)) newerBeta = true
-                            continue
-                        }
-                        if (!includeBeta && devTag) {
-                            if (newer(release.tag, current)) newerDev = true
-                            continue
-                        }
-                        anyAllowed = true
-                        if (!newer(release.tag, current)) continue
-                        if (best == null || newer(release.tag, best.tag)) best = release
+            if (!includeBeta) {
+                val tag = latestTag(settings, token)
+                val feed = try {
+                    feedReleases(settings, token)
+                } catch (e: Exception) {
+                    emptyList()
+                }
+                val latestEntry = feed.firstOrNull { it.tag.equals(tag, true) }
+                val latestIsDev = isDevTag(tag, latestEntry?.name ?: "") || latestEntry?.prerelease == true
+                if (!latestIsDev) {
+                    if (!newer(tag, current)) {
+                        normalChannelHints(feed, current)
+                        return null
                     }
-                    if (best == null) {
-                        lastError = when {
-                            newerDev ->
-                                "A newer dev beta is available. Turn on Download dev beta updates in Settings, Updates."
-                            newerBeta ->
-                                "A newer beta is available. Turn on Include beta and pre-release updates in Settings, Updates."
-                            !anyAllowed && includeBeta ->
-                                "GitHub has no published release with a version tag."
-                            !anyAllowed ->
-                                "GitHub has no normal release with a version tag."
-                            else -> ""
-                        }
+                    val release = releaseFromPublic(settings, tag, token, feed)
+                    if (release == null) {
+                        lastError = "GitHub has no release details for $tag."
+                        return null
                     }
-                    best
+                    return release
                 }
-                401 -> {
-                    lastError = "GitHub rejected the request. Check the token in Settings, Updates, and that the repository is public."
-                    null
+                // The normal channel never takes a dev or pre-release tag, even if its box was missed.
+                var best: FeedRelease? = null
+                for (entry in feed) {
+                    if (entry.prerelease || isDevTag(entry.tag, entry.name)) continue
+                    if (!newer(entry.tag, current)) continue
+                    if (best == null || newer(entry.tag, best.tag)) best = entry
                 }
-                403, 429 -> {
-                    lastRateLimited = true
-                    lastError = if (token.isBlank()) {
-                        "GitHub asked for a pause: the hourly check limit is full. Add a token for dev beta updates, or wait a while."
-                    } else {
-                        "GitHub asked for a pause or refused the token. Check the token, or wait a while."
-                    }
-                    null
-                }
-                404 -> {
-                    lastError = "GitHub has no published release for this app, or the repository is private. A dev beta token may be needed."
-                    null
-                }
-                else -> {
-                    lastError = "GitHub answered with HTTP ${reply.code}."
-                    null
-                }
+                if (best != null) return releaseFromPublic(settings, best.tag, token, feed)
+                normalChannelHints(feed, current)
+                return null
             }
+            val feed = feedReleases(settings, token)
+            var anyAllowed = false
+            var best: FeedRelease? = null
+            for (release in feed) {
+                val devTag = isDevTag(release.tag, release.name)
+                if (release.prerelease && !includeBeta) continue
+                if (!includeBeta && devTag) continue
+                anyAllowed = true
+                if (!newer(release.tag, current)) continue
+                if (best == null || newer(release.tag, best.tag)) best = release
+            }
+            if (best == null) {
+                lastError = when {
+                    !anyAllowed && includeBeta ->
+                        "GitHub has no published release with a version tag."
+                    !anyAllowed ->
+                        "GitHub has no normal release with a version tag."
+                    else -> ""
+                }
+                return null
+            }
+            val release = releaseFromPublic(settings, best.tag, token, feed)
+            if (release == null) lastError = "GitHub has no release details for ${best.tag}."
+            release
+        } catch (e: FetchError) {
+            lastRateLimited = e.rateLimited
+            lastError = e.message ?: "GitHub could not be reached."
+            null
         } catch (e: Exception) {
             lastError = "The phone could not reach GitHub. Check the connection."
             null
         }
     }
-
-    /** One release from the GitHub list. A blank tag is skipped. */
-    private fun releaseFrom(json: JSONObject): Release? {
-        val tag = json.optString("tag_name")
-        if (tag.isBlank()) return null
-        val assets = json.optJSONArray("assets")
-        var apk = ""
-        var size = 0L
-        if (assets != null) {
-            for (i in 0 until assets.length()) {
-                val asset = assets.optJSONObject(i) ?: continue
-                if (asset.optString("name").endsWith(".apk", true)) {
-                    apk = asset.optString("browser_download_url")
-                    size = asset.optLong("size", 0L)
-                    if (apk.isNotBlank()) break
-                }
-            }
-        }
-        val name = json.optString("name")
-            .takeUnless { it.isBlank() || it == "null" }
-            ?: "Titanium Guard $tag"
-        val notes = json.optString("body").takeUnless { it == "null" } ?: ""
-        return Release(
-            tag = tag,
-            name = name,
-            page = json.optString("html_url"),
-            apk = apk,
-            notes = notes,
-            publishedAt = publishedAt(json.optString("published_at")),
-            sizeBytes = size,
-            prerelease = isPrerelease(json, tag),
-            draft = json.optBoolean("draft", false)
-        )
-    }
-
-    private fun isPrerelease(json: JSONObject, tag: String): Boolean =
-        json.optBoolean("prerelease", false) ||
-            tag.trim().removePrefix("v").removePrefix("V").contains('-')
 
     /** Find one release by its exact tag, for the rollback list. */
     fun releaseByTag(context: Context, tag: String): Release? {
@@ -292,15 +499,16 @@ object Updater {
         val token = tokenFor(settings)
         val clean = tag.trim()
         return try {
-            var reply = get(api(settings, "/tags/$clean"), token)
-            if (reply.code == 404 && !clean.startsWith("v", ignoreCase = true)) {
-                reply = get(api(settings, "/tags/v$clean"), token)
+            val feed = feedReleases(settings, token)
+            var release = releaseFromPublic(settings, clean, token, feed)
+            if (release == null && !clean.startsWith("v", ignoreCase = true)) {
+                release = releaseFromPublic(settings, "v$clean", token, feed)
             }
-            if (reply.code != 200) {
-                lastError = "Release $clean was not found."
-                return null
-            }
-            releaseFrom(JSONObject(reply.body))
+            if (release == null) lastError = "Release $clean was not found."
+            release
+        } catch (e: FetchError) {
+            lastError = e.message ?: "Release $clean was not found."
+            null
         } catch (e: Exception) {
             lastError = "The phone could not reach GitHub for that release."
             null
@@ -308,8 +516,9 @@ object Updater {
     }
 
     /**
-     * Download the APK for [release] into the app's external Download folder.
-     * Returns the file, or null on failure with [lastError] set.
+     * Download the APK for [release] into the app's private download folder.
+     * The file must match the release hash (when GitHub gives one) and the
+     * app's signing certificate. Returns the file, or null with [lastError] set.
      */
     fun downloadApk(context: Context, release: Release): File? {
         lastError = ""
@@ -318,9 +527,17 @@ object Updater {
             lastError = "This release has no APK file."
             return null
         }
+        if (!release.apk.startsWith("https://", ignoreCase = true)) {
+            lastError = "The update link is not HTTPS."
+            return null
+        }
+        if (!isGitHubHost(URL(release.apk).host.lowercase(Locale.US))) {
+            lastError = "The update link is not a GitHub address."
+            return null
+        }
         val settings = Settings.get(context)
         val token = tokenFor(settings)
-        val dir = context.getExternalFilesDir("Download") ?: File(context.filesDir, "downloads")
+        val dir = File(context.applicationContext.filesDir, "downloads")
         if (!dir.isDirectory && !dir.mkdirs()) {
             lastError = "Cannot create the download folder."
             return null
@@ -328,13 +545,19 @@ object Updater {
         val safeTag = release.tag.trim().removePrefix("v").replace(Regex("[^A-Za-z0-9._-]"), "_")
         val file = File(dir, "TitaniumGuard-$safeTag.apk")
         if (file.isFile && file.length() > 0 && (release.sizeBytes <= 0L || file.length() == release.sizeBytes)) {
-            lastDownloaded = file
-            return file
+            val hashOk = release.apkSha256.isBlank() ||
+                sha256File(file).equals(release.apkSha256, ignoreCase = true)
+            if (hashOk && apkSignedByApp(context, file)) {
+                lastDownloaded = file
+                return file
+            }
+            file.delete()
         }
         val temp = File(dir, file.name + ".part")
         return try {
             var url = release.apk
             var redirects = 0
+            val digest = MessageDigest.getInstance("SHA-256")
             while (true) {
                 val connection = (URL(url).openConnection() as HttpURLConnection).apply {
                     requestMethod = "GET"
@@ -343,7 +566,7 @@ object Updater {
                     instanceFollowRedirects = false
                     setRequestProperty("User-Agent", "PowerGuard-Android")
                     val host = URL(url).host.lowercase(Locale.US)
-                    if (token.isNotBlank() && (host.endsWith("github.com") || host.endsWith("githubusercontent.com"))) {
+                    if (token.isNotBlank() && isGitHubHost(host)) {
                         setRequestProperty("Authorization", "Bearer $token")
                     }
                 }
@@ -355,7 +578,14 @@ object Updater {
                         lastError = "The download redirect was not valid."
                         return null
                     }
-                    url = if (next.startsWith("http")) next else URL(URL(url), next).toString()
+                    val nextUrl = if (next.startsWith("http", ignoreCase = true)) next else URL(URL(url), next).toString()
+                    if (!nextUrl.startsWith("https://", ignoreCase = true) ||
+                        !isGitHubHost(URL(nextUrl).host.lowercase(Locale.US))
+                    ) {
+                        lastError = "The download redirect went to an untrusted address."
+                        return null
+                    }
+                    url = nextUrl
                     redirects += 1
                     continue
                 }
@@ -365,9 +595,30 @@ object Updater {
                     return null
                 }
                 connection.inputStream.use { input ->
-                    temp.outputStream().use { output -> input.copyTo(output) }
+                    temp.outputStream().use { output ->
+                        val buffer = ByteArray(8192)
+                        while (true) {
+                            val read = input.read(buffer)
+                            if (read < 0) break
+                            digest.update(buffer, 0, read)
+                            output.write(buffer, 0, read)
+                        }
+                    }
                 }
                 connection.disconnect()
+                val actual = digest.digest().joinToString("") { "%02x".format(it) }
+                if (release.apkSha256.isNotBlank() &&
+                    !actual.equals(release.apkSha256, ignoreCase = true)
+                ) {
+                    temp.delete()
+                    lastError = "The update file failed its hash check."
+                    return null
+                }
+                if (!apkSignedByApp(context, temp)) {
+                    temp.delete()
+                    lastError = "The update file is not signed by the same key as this app."
+                    return null
+                }
                 if (!temp.renameTo(file)) {
                     temp.copyTo(file, overwrite = true)
                     temp.delete()
@@ -380,7 +631,7 @@ object Updater {
             file
         } catch (e: Exception) {
             lastError = "Download failed. Check the connection and the token."
-            DebugLog.log(context, "update: download failed: ${e.message}")
+            DebugLog.log(context, "update: download failed: ${e.javaClass.simpleName}")
             temp.delete()
             null
         }
@@ -405,14 +656,33 @@ object Updater {
 
     /** Hand the downloaded APK to Android's installer. Returns false if settings must be opened. */
     fun installApk(context: Context, file: File): Boolean {
-        if (!file.isFile) {
-            lastError = "The APK file is missing. Download it first."
+        if (Integrity.blocked(context)) return false
+        if (!isVerifiedDownload(context, file)) {
+            lastError = "That update file is not trusted. Download it again."
             return false
         }
         if (!canInstall(context)) {
             lastError = "Allow Titanium Guard to install unknown apps, then press Install to continue."
             openInstallSettings(context)
             return false
+        }
+        val info = archiveInfo(context, file)
+        val versionName = info?.versionName ?: ""
+        val versionCode = if (info == null) -1L else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            info.longVersionCode
+        } else {
+            @Suppress("DEPRECATION")
+            info.versionCode.toLong()
+        }
+        val signer = Integrity.signingCertSha256(context) ?: ""
+        if (versionName.isNotBlank() && versionCode >= 0L) {
+            Integrity.registerVerifiedUpdate(
+                context,
+                versionName,
+                versionCode,
+                sha256File(file),
+                signer
+            )
         }
         return try {
             val uri = FileProvider.getUriForFile(context, "${context.packageName}.files", file)
@@ -427,6 +697,89 @@ object Updater {
             false
         }
     }
+
+    /** True when a path is inside this app's private download folder and the APK is trusted. */
+    fun isVerifiedDownload(context: Context, file: File): Boolean {
+        return try {
+            val dir = File(context.applicationContext.filesDir, "downloads").canonicalFile
+            val target = file.canonicalFile
+            if (target.parentFile != dir) return false
+            if (!target.isFile || target.length() <= 0L) return false
+            if (!target.name.endsWith(".apk", ignoreCase = true)) return false
+            apkSignedByApp(context, target)
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    private fun isGitHubHost(host: String): Boolean =
+        host == "github.com" || host.endsWith(".github.com") ||
+            host == "githubusercontent.com" || host.endsWith(".githubusercontent.com")
+
+    private fun sha256File(file: File): String = try {
+        val md = MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { input ->
+            val buffer = ByteArray(8192)
+            while (true) {
+                val read = input.read(buffer)
+                if (read < 0) break
+                md.update(buffer, 0, read)
+            }
+        }
+        md.digest().joinToString("") { "%02x".format(it) }
+    } catch (e: Exception) {
+        ""
+    }
+
+    private fun archiveInfo(context: Context, file: File): android.content.pm.PackageInfo? {
+        val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            PackageManager.GET_SIGNING_CERTIFICATES
+        } else {
+            @Suppress("DEPRECATION")
+            PackageManager.GET_SIGNATURES
+        }
+        return try {
+            context.packageManager.getPackageArchiveInfo(file.absolutePath, flags)
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    /** The update must have the same package name and signing certificate as this app. */
+    private fun apkSignedByApp(context: Context, file: File): Boolean {
+        val archive = archiveInfo(context, file) ?: return false
+        if (archive.packageName != context.packageName) return false
+        val archiveSigners = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            archive.signingInfo?.apkContentsSigners
+        } else {
+            @Suppress("DEPRECATION")
+            archive.signatures
+        }
+        val appInfo = try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                context.packageManager.getPackageInfo(context.packageName, PackageManager.GET_SIGNING_CERTIFICATES)
+            } else {
+                @Suppress("DEPRECATION")
+                context.packageManager.getPackageInfo(context.packageName, PackageManager.GET_SIGNATURES)
+            }
+        } catch (e: Exception) {
+            null
+        } ?: return false
+        val appSigners = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            appInfo.signingInfo?.apkContentsSigners
+        } else {
+            @Suppress("DEPRECATION")
+            appInfo.signatures
+        }
+        if (archiveSigners.isNullOrEmpty() || appSigners.isNullOrEmpty()) return false
+        val wanted = appSigners.map { sha256Bytes(it.toByteArray()) }.toSet()
+        val got = archiveSigners.map { sha256Bytes(it.toByteArray()) }.toSet()
+        return wanted == got
+    }
+
+    private fun sha256Bytes(bytes: ByteArray): String =
+        MessageDigest.getInstance("SHA-256").digest(bytes)
+            .joinToString("") { "%02x".format(it) }
 
     /** Remember the version that ran on this phone, for the rollback list. */
     fun recordInstalled(context: Context) {

@@ -29,8 +29,8 @@ pub fn run() -> eframe::Result<()> {
     let title = "Titanium Apps Uninstaller".to_string();
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(title.clone())
-        .with_inner_size([410.0, 290.0])
-        .with_min_inner_size([370.0, 260.0]);
+        .with_inner_size([500.0, 400.0])
+        .with_min_inner_size([460.0, 360.0]);
     if let Some(icon) = setup::icon() {
         viewport = viewport.with_icon(icon);
     }
@@ -59,6 +59,7 @@ struct UninstallApp {
     error: Option<String>,
     progress: f32,
     step: String,
+    started_at: Option<Instant>,
     started: bool,
     removed: bool,
     removed_at: Option<Instant>,
@@ -76,6 +77,7 @@ impl UninstallApp {
             error: None,
             progress: 0.0,
             step: String::new(),
+            started_at: None,
             started: false,
             removed: false,
             removed_at: None,
@@ -87,25 +89,34 @@ impl UninstallApp {
 
     fn run_uninstall(&mut self) {
         if !self.allowed {
-            self.error = Some(
-                "Administrator rights are required to remove a program installed for all users. Close this window and run the uninstaller again, choosing Yes at the Windows prompt."
-                    .to_string(),
-            );
+            let message = "Administrator rights are required to remove a program installed for all users. Close this window and run the uninstaller again, choosing Yes at the Windows prompt.".to_string();
+            setup::setup_log(format!("uninstall blocked: {message}"));
+            self.error = Some(message);
             return;
         }
         let keep = self.keep_settings;
+        setup::setup_log(format!(
+            "uninstall requested from {}, keep settings: {keep}",
+            setup::install_dir().display()
+        ));
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
         self.error = None;
         self.progress = 0.0;
         self.step = "Starting".to_string();
+        self.started_at = Some(Instant::now());
         self.started = true;
         let ctx = self.ctx.clone();
         thread::spawn(move || {
             let result = setup::uninstall(keep, &mut |p, msg| {
+                setup::setup_log(format!("uninstall: {:.0}% {msg}", p * 100.0));
                 let _ = tx.send(Msg::Progress(p, msg));
                 ctx.request_repaint();
             });
+            match &result {
+                Ok(()) => setup::setup_log("uninstall result: success"),
+                Err(e) => setup::setup_log(format!("uninstall result: failed: {e}")),
+            }
             let _ = tx.send(Msg::Done(result));
             ctx.request_repaint();
         });
@@ -208,14 +219,14 @@ fn primary(text: &str) -> egui::Button<'static> {
     egui::Button::new(RichText::new(text.to_owned()).size(14.0).strong().color(INK))
         .fill(ACCENT)
         .rounding(egui::Rounding::same(8.0))
-        .min_size(egui::vec2(132.0, 38.0))
+        .min_size(egui::vec2(140.0, 40.0))
 }
 
 fn secondary(text: &str) -> egui::Button<'static> {
     egui::Button::new(RichText::new(text.to_owned()).size(13.5))
         .fill(CONTROL)
         .rounding(egui::Rounding::same(8.0))
-        .min_size(egui::vec2(104.0, 38.0))
+        .min_size(egui::vec2(112.0, 40.0))
 }
 
 fn card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
@@ -226,6 +237,35 @@ fn card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
         .stroke(egui::Stroke::new(1.0_f32, LINE))
         .show(ui, add)
         .inner
+}
+
+fn human_eta(seconds: u64) -> String {
+    if seconds <= 5 {
+        "a few seconds".to_string()
+    } else if seconds < 60 {
+        format!("about {seconds} seconds")
+    } else if seconds < 120 {
+        "about 1 minute".to_string()
+    } else {
+        format!("about {} minutes", (seconds + 30) / 60)
+    }
+}
+
+fn eta_text(progress: f32, started: Option<Instant>) -> String {
+    if progress >= 0.999 {
+        return "Finishing".to_string();
+    }
+    let Some(started) = started else {
+        return "Estimating time left...".to_string();
+    };
+    if progress < 0.03 || started.elapsed().as_secs() < 1 {
+        return "Estimating time left...".to_string();
+    }
+    let remaining = started.elapsed().as_secs_f64() * (1.0 - progress as f64) / progress as f64;
+    format!(
+        "Estimated time left: {}",
+        human_eta(remaining.ceil().max(1.0) as u64)
+    )
 }
 
 fn check_mark(painter: &egui::Painter, center: egui::Pos2, color: Color32) {
@@ -279,6 +319,19 @@ impl eframe::App for UninstallApp {
                                 .size(12.0)
                                 .color(MUTED),
                         );
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let button = egui::Button::new(RichText::new("View log").size(12.0))
+                            .fill(CONTROL)
+                            .rounding(egui::Rounding::same(6.0))
+                            .min_size(egui::vec2(88.0, 32.0));
+                        if ui
+                            .add(button)
+                            .on_hover_text(setup::setup_log_path().display().to_string())
+                            .clicked()
+                        {
+                            setup::open_setup_log();
+                        }
                     });
                 });
                 ui.add_space(14.0);
@@ -360,6 +413,11 @@ impl eframe::App for UninstallApp {
                     if let Some(err) = &self.error {
                         ui.add_space(8.0);
                         error_note(ui, err);
+                        ui.label(
+                            RichText::new(format!("Log: {}", setup::setup_log_path().display()))
+                                .size(10.5)
+                                .color(MUTED),
+                        );
                     }
                 } else {
                     let percent = (self.progress * 100.0).round().clamp(0.0, 100.0);
@@ -383,16 +441,28 @@ impl eframe::App for UninstallApp {
                                 .color(ACCENT),
                         );
                     });
-                    ui.add_space(8.0);
-                    ui.label(
-                        RichText::new(if self.step.is_empty() {
-                            "Preparing"
-                        } else {
-                            &self.step
-                        })
-                        .size(12.5)
-                        .color(MUTED),
-                    );
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(if self.step.is_empty() {
+                                "Preparing"
+                            } else {
+                                &self.step
+                            })
+                            .size(12.5)
+                            .color(MUTED),
+                        );
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                ui.label(
+                                    RichText::new(eta_text(self.progress, self.started_at))
+                                        .size(12.0)
+                                        .color(ACCENT),
+                                );
+                            },
+                        );
+                    });
                     if let Some(err) = &self.error {
                         ui.add_space(8.0);
                         error_note(ui, err);
@@ -400,20 +470,8 @@ impl eframe::App for UninstallApp {
                 }
 
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-                    ui.add_space(2.0);
+                    ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        let hint = if self.removed {
-                            "This window closes by itself in a moment."
-                        } else if !self.started {
-                            if self.allowed {
-                                "Nothing is removed until you press Uninstall."
-                            } else {
-                                "Administrator rights are required to remove this copy."
-                            }
-                        } else {
-                            "Keep this window open until it finishes."
-                        };
-                        ui.label(RichText::new(hint).size(11.5).color(MUTED));
                         ui.with_layout(
                             egui::Layout::right_to_left(egui::Align::Center),
                             |ui| {
@@ -433,7 +491,7 @@ impl eframe::App for UninstallApp {
                                     )
                                     .fill(RED)
                                     .rounding(egui::Rounding::same(8.0))
-                                    .min_size(egui::vec2(176.0, 38.0));
+                                    .min_size(egui::vec2(210.0, 40.0));
                                     if ui.add_enabled(self.allowed, button).clicked() {
                                         self.run_uninstall();
                                     }
@@ -446,6 +504,19 @@ impl eframe::App for UninstallApp {
                             },
                         );
                     });
+                    ui.add_space(2.0);
+                    let hint = if self.removed {
+                        "This window closes by itself in a moment."
+                    } else if !self.started {
+                        if self.allowed {
+                            "Nothing is removed until you press Uninstall."
+                        } else {
+                            "Administrator rights are required to remove this copy."
+                        }
+                    } else {
+                        "Keep this window open until it finishes."
+                    };
+                    ui.label(RichText::new(hint).size(11.5).color(MUTED));
                 });
             });
     }

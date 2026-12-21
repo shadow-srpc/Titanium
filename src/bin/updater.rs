@@ -18,9 +18,60 @@
 #[path = "../brand.rs"]
 mod brand;
 
+#[path = "../github_public.rs"]
+mod github_public;
+
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
+
+/// The update log, shared with the app and the update script.
+fn log_path() -> PathBuf {
+    brand::data_root().join("logs").join("update.log")
+}
+
+/// Make sure the log file exists before a viewer opens it.
+fn ensure_log_file() -> PathBuf {
+    let path = log_path();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if !path.is_file() {
+        let _ = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path);
+    }
+    path
+}
+
+#[cfg(windows)]
+fn open_log() {
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    let path = ensure_log_file();
+    let verb: Vec<u16> = "open\0".encode_utf16().collect();
+    let file: Vec<u16> = path
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            file.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn open_log() {
+    let _ = ensure_log_file();
+}
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -31,10 +82,22 @@ fn main() {
         return;
     }
     let quiet = args.iter().any(|a| a == "--quiet");
+    if let Some(job) = value(&args, "--job").map(PathBuf::from) {
+        if !allowed_privileged_path(&job) {
+            log("updater: refused a job outside the protected manager folder");
+            return;
+        }
+        run_chain_job(&job, quiet);
+        return;
+    }
     let Some(script) = value(&args, "--script").map(PathBuf::from) else {
         manual(args.iter().any(|a| a == "--local"));
         return;
     };
+    if !allowed_privileged_path(&script) {
+        log("updater: refused a script outside the protected manager folder");
+        return;
+    }
     if !script.is_file() {
         log(&format!(
             "updater: {} is missing, so the update did not start",
@@ -86,6 +149,404 @@ fn main() {
     let _ = std::fs::remove_file(&script);
 }
 
+/// One release in a chained update job.
+#[derive(Clone)]
+struct ChainStep {
+    tag: String,
+    version: String,
+    script: PathBuf,
+    exe_url: String,
+    dest: PathBuf,
+    sha256: Option<String>,
+}
+
+/// Run every release in one updater run. Each release is downloaded and its
+/// script applied in order; intermediate versions are not started and the
+/// final script opens the app once.
+fn run_chain_job(job_path: &Path, quiet: bool) {
+    let text = match std::fs::read_to_string(job_path) {
+        Ok(text) => text,
+        Err(e) => {
+            log(&format!("updater: could not read {}: {e}", job_path.display()));
+            return;
+        }
+    };
+    let value: serde_json::Value = match serde_json::from_str(&text) {
+        Ok(value) => value,
+        Err(e) => {
+            log(&format!("updater: could not read the chain job: {e}"));
+            let _ = std::fs::remove_file(job_path);
+            return;
+        }
+    };
+    let mut steps: Vec<ChainStep> = Vec::new();
+    if let Some(list) = value.get("steps").and_then(|v| v.as_array()) {
+        for item in list {
+            let tag = item.get("tag").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let version = item
+                .get("version")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let script = item.get("script").and_then(|v| v.as_str()).unwrap_or("");
+            let exe_url = item.get("exe_url").and_then(|v| v.as_str()).unwrap_or("");
+            let dest = item.get("dest").and_then(|v| v.as_str()).unwrap_or("");
+            let sha256 = item
+                .get("sha256")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string);
+            if script.is_empty() || exe_url.is_empty() || dest.is_empty() {
+                continue;
+            }
+            steps.push(ChainStep {
+                tag,
+                version,
+                script: PathBuf::from(script),
+                exe_url: exe_url.to_string(),
+                dest: PathBuf::from(dest),
+                sha256,
+            });
+        }
+    }
+    if steps.is_empty() {
+        log("updater: the chain job has no steps");
+        let _ = std::fs::remove_file(job_path);
+        return;
+    }
+    let staging = brand::data_root().join("update");
+    let progress = value
+        .get("progress")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| staging.join("chain-progress.txt"));
+    let script_progress = value
+        .get("script_progress")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| staging.join("progress.txt"));
+    let current_exe = value
+        .get("current_exe")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let scripts: Vec<PathBuf> = value
+        .get("scripts")
+        .and_then(|v| v.as_array())
+        .map(|list| {
+            list.iter()
+                .filter_map(|v| v.as_str())
+                .map(PathBuf::from)
+                .collect()
+        })
+        .unwrap_or_else(|| steps.iter().map(|s| s.script.clone()).collect());
+    let _ = std::fs::remove_file(&progress);
+    log(&format!(
+        "updater: running a chain of {} releases",
+        steps.len()
+    ));
+    let worker_steps = steps.clone();
+    let worker_progress = progress.clone();
+    let worker_script_progress = script_progress.clone();
+    let worker_current = current_exe.clone();
+    let worker = std::thread::spawn(move || {
+        run_chain_steps(
+            &worker_steps,
+            &worker_progress,
+            &worker_script_progress,
+            worker_current.as_deref(),
+        )
+    });
+    let success = {
+        #[cfg(windows)]
+        {
+            if ui_ready() && !quiet {
+                window::run_worker(worker, &progress)
+            } else {
+                wait_worker(worker)
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            wait_worker(worker)
+        }
+    };
+    for script in scripts {
+        let _ = std::fs::remove_file(script);
+    }
+    let _ = std::fs::remove_file(job_path);
+    let _ = std::fs::remove_file(&progress);
+    let _ = std::fs::remove_file(&script_progress);
+    let _ = std::fs::remove_dir_all(staging.join("chain"));
+    if success {
+        log("updater: the chain finished");
+    } else {
+        log("updater: the chain ended without finishing");
+    }
+    install_uninstaller_from_release();
+    install_rollback_from_release();
+}
+
+/// Wait for the chain worker with no window and return whether it succeeded.
+fn wait_worker(worker: std::thread::JoinHandle<bool>) -> bool {
+    worker.join().unwrap_or(false)
+}
+
+/// Download one release exe, check it and report progress as an overall part.
+fn download_chain_exe(
+    step: &ChainStep,
+    progress: &Path,
+    base: f32,
+    span: f32,
+    index: usize,
+    total: usize,
+) -> Result<(), String> {
+    use sha2::Digest;
+    use std::io::{Read, Write};
+    let resp = updater_get(&step.exe_url, "application/octet-stream")
+        .call()
+        .map_err(|e| format!("GitHub returned {e}"))?;
+    let content_len: u64 = resp
+        .header("Content-Length")
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0);
+    if let Some(parent) = step.dest.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    }
+    let mut file = std::fs::File::create(&step.dest)
+        .map_err(|e| format!("cannot write {}: {e}", step.dest.display()))?;
+    let mut reader = resp.into_reader();
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut done: u64 = 0;
+    let mut hasher = sha2::Sha256::new();
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| format!("transfer interrupted: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        file.write_all(&buf[..n])
+            .map_err(|e| format!("cannot write {}: {e}", step.dest.display()))?;
+        hasher.update(&buf[..n]);
+        done += n as u64;
+        let share = if content_len > 0 {
+            done as f32 / content_len as f32
+        } else {
+            0.0
+        };
+        write_progress(
+            progress,
+            base + span * share.clamp(0.0, 1.0),
+            format!(
+                "Downloading {} (step {} of {}) {:.0}%",
+                step.version,
+                index + 1,
+                total,
+                share.clamp(0.0, 1.0) * 100.0
+            ),
+        );
+    }
+    drop(file);
+    let bytes = std::fs::read(&step.dest)
+        .map_err(|e| format!("cannot read {}: {e}", step.dest.display()))?;
+    if bytes.len() < 500_000 || !bytes.starts_with(b"MZ") {
+        let _ = std::fs::remove_file(&step.dest);
+        return Err("the download is not a Windows program".to_string());
+    }
+    if let Some(want) = &step.sha256 {
+        let got: String = hasher
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        if !got.eq_ignore_ascii_case(want) {
+            let _ = std::fs::remove_file(&step.dest);
+            return Err("the downloaded program does not match its sha256".to_string());
+        }
+    }
+    if !bytes_have_version(&bytes, &step.version) {
+        let _ = std::fs::remove_file(&step.dest);
+        return Err(format!(
+            "the downloaded program is not version {}",
+            step.version
+        ));
+    }
+    Ok(())
+}
+
+/// True when the bytes name this exact version (not a longer version with the
+/// same prefix).
+fn bytes_have_version(bytes: &[u8], version: &str) -> bool {
+    let needle = version.as_bytes();
+    if needle.is_empty() {
+        return true;
+    }
+    let continues = |b: u8| b.is_ascii_alphanumeric() || b == b'.' || b == b'-';
+    bytes.windows(needle.len()).enumerate().any(|(i, window)| {
+        if window != needle {
+            return false;
+        }
+        let before = i.checked_sub(1).and_then(|j| bytes.get(j)).copied();
+        let after = bytes.get(i + needle.len()).copied();
+        let before_ok = before.map_or(true, |b| !continues(b) || b == b'v' || b == b'V');
+        let after_ok = after.map_or(true, |b| !continues(b));
+        before_ok && after_ok
+    })
+}
+
+/// A short time estimate a person can read at a glance.
+fn human_eta(seconds: u64) -> String {
+    if seconds <= 5 {
+        "a few seconds".to_string()
+    } else if seconds < 60 {
+        format!("about {seconds} seconds")
+    } else if seconds < 120 {
+        "about 1 minute".to_string()
+    } else {
+        format!("about {} minutes", (seconds + 30) / 60)
+    }
+}
+
+/// Estimated time left from the percentage and elapsed time.
+fn eta_line(percent: u32, elapsed: std::time::Duration) -> String {
+    if percent >= 100 {
+        return "Finished".to_string();
+    }
+    if percent < 3 || elapsed.as_secs() < 1 {
+        return "Estimating time left...".to_string();
+    }
+    let remaining = elapsed.as_secs_f64() * (100 - percent) as f64 / percent as f64;
+    format!("About {} left", human_eta(remaining.ceil().max(1.0) as u64))
+}
+
+/// Write the two-line progress file the update window reads.
+fn write_progress(path: &Path, percent: f32, text: String) {
+    let value = percent.round().clamp(0.0, 100.0) as u32;
+    let _ = std::fs::write(path, format!("{value}\r\n{text}\r\n"));
+}
+
+/// Read the two-line progress file written by a script.
+fn read_progress_file(path: &Path) -> Option<(u32, String)> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut lines = text.lines();
+    let percent: u32 = lines.next()?.trim().parse().ok()?;
+    let step = lines.collect::<Vec<&str>>().join(" ").trim().to_string();
+    Some((percent.min(100), step))
+}
+
+/// Install every chain step. Returns true only when all steps succeeded.
+fn run_chain_steps(
+    steps: &[ChainStep],
+    progress: &Path,
+    script_progress: &Path,
+    current_exe: Option<&Path>,
+) -> bool {
+    let total = steps.len();
+    let mut any_script_started = false;
+    for (i, step) in steps.iter().enumerate() {
+        let dl_base = if total > 0 {
+            30.0 * i as f32 / total as f32
+        } else {
+            0.0
+        };
+        let dl_span = if total > 0 { 30.0 / total as f32 } else { 0.0 };
+        write_progress(
+            progress,
+            dl_base,
+            format!("Downloading {} (step {} of {})", step.version, i + 1, total),
+        );
+        if let Err(e) = download_chain_exe(step, progress, dl_base, dl_span, i, total) {
+            log(&format!("updater: could not download {}: {e}", step.tag));
+            write_progress(
+                progress,
+                100.0,
+                format!("The download for {} failed.", step.version),
+            );
+            if !any_script_started {
+                // Give the running copy time to finish closing before opening
+                // it again.
+                std::thread::sleep(std::time::Duration::from_millis(1200));
+                if let Some(exe) = current_exe {
+                    if exe.is_file() {
+                        let _ = Command::new(exe).spawn();
+                    }
+                }
+            }
+            return false;
+        }
+        let _ = std::fs::remove_file(script_progress);
+        let Some(mut child) = start_script(&step.script) else {
+            log(&format!("updater: could not run the script for {}", step.tag));
+            write_progress(
+                progress,
+                100.0,
+                format!("The update to {} could not start.", step.version),
+            );
+            if !any_script_started {
+                std::thread::sleep(std::time::Duration::from_millis(1200));
+                if let Some(exe) = current_exe {
+                    if exe.is_file() {
+                        let _ = Command::new(exe).spawn();
+                    }
+                }
+            }
+            return false;
+        };
+        any_script_started = true;
+        log(&format!(
+            "updater: running step {} of {} ({})",
+            i + 1,
+            total,
+            step.tag
+        ));
+        let base = 30.0 + 70.0 * i as f32 / total as f32;
+        let span = 70.0 / total as f32;
+        loop {
+            if let Ok(Some(status)) = child.try_wait() {
+                if !status.success() {
+                    log(&format!(
+                        "updater: step {} ({}) ended without finishing",
+                        i + 1,
+                        step.tag
+                    ));
+                    write_progress(
+                        progress,
+                        100.0,
+                        format!("The update to {} did not finish.", step.version),
+                    );
+                    return false;
+                }
+                break;
+            }
+            if let Some((p, text)) = read_progress_file(script_progress) {
+                let overall = base + span * (p.min(100) as f32 / 100.0);
+                write_progress(
+                    progress,
+                    overall,
+                    format!(
+                        "Installing {} (step {} of {}): {}",
+                        step.version,
+                        i + 1,
+                        total,
+                        text
+                    ),
+                );
+            }
+            std::thread::sleep(std::time::Duration::from_millis(80));
+        }
+    }
+    write_progress(
+        progress,
+        100.0,
+        "Done. Titanium Guard is open again.".to_string(),
+    );
+    true
+}
+
 /// Read the GitHub token from a plain settings.json, only to authorise the
 /// uninstaller download. The token is never written to the log or request.
 fn updater_github_token() -> Option<String> {
@@ -112,52 +573,33 @@ fn updater_get(url: &str, accept: &str) -> ureq::Request {
     }
 }
 
-/// Find the uninstaller link on the release page for `tag`.
+/// Find the uninstaller link from the public release page for `tag`. This
+/// reads github.com pages only, not the API, so it spends no API quota.
 fn release_uninstaller_url(repo: &str, tag: &str) -> Result<String, String> {
-    let api = format!("https://api.github.com/repos/{repo}/releases/tags/{tag}");
-    let resp = updater_get(&api, "application/vnd.github+json")
-        .call()
-        .map_err(|e| format!("GitHub returned {e}"))?;
-    let json: serde_json::Value = resp
-        .into_json()
-        .map_err(|e| format!("could not read the GitHub answer: {e}"))?;
-    let assets = json
-        .get("assets")
-        .and_then(|v| v.as_array())
-        .ok_or_else(|| "the release has no files".to_string())?;
+    let ua = format!("{}-updater", brand::NAME);
+    let token = updater_github_token();
+    let release = github_public::release_for_tag(repo, tag, &ua, token.as_deref())?;
+    let assets = &release.assets;
     let named = |want: &str| {
-        assets.iter().find(|a| {
-            a.get("name")
-                .and_then(|n| n.as_str())
-                .map(|n| n.eq_ignore_ascii_case(want))
-                .unwrap_or(false)
-        })
+        assets
+            .iter()
+            .find(|a| github_public::same_asset(&a.name, want))
     };
     let asset = named(brand::UNINSTALLER_NAME)
         .or_else(|| named("uninstaller.exe"))
-        .or_else(|| named("Uninstaller.exe"))
         .or_else(|| named("uninstaller"))
         .or_else(|| named(brand::INSTALLER_NAME))
         .or_else(|| named("installer.exe"))
-        .or_else(|| named("Installer.exe"))
         .or_else(|| named("installer"))
         .or_else(|| {
             assets.iter().find(|a| {
-                let lower = a
-                    .get("name")
-                    .and_then(|n| n.as_str())
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
+                let lower = a.name.to_ascii_lowercase();
                 lower.ends_with(".exe") && lower.contains("uninstall")
             })
         })
         .or_else(|| {
             assets.iter().find(|a| {
-                let lower = a
-                    .get("name")
-                    .and_then(|n| n.as_str())
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
+                let lower = a.name.to_ascii_lowercase();
                 lower.ends_with(".exe")
                     && lower.contains("install")
                     && !lower.contains("uninstall")
@@ -166,12 +608,7 @@ fn release_uninstaller_url(repo: &str, tag: &str) -> Result<String, String> {
             })
         })
         .ok_or_else(|| "the release has no uninstaller or installer".to_string())?;
-    asset
-        .get("url")
-        .and_then(|u| u.as_str())
-        .or_else(|| asset.get("browser_download_url").and_then(|u| u.as_str()))
-        .map(str::to_string)
-        .ok_or_else(|| "the uninstaller has no download link".to_string())
+    Ok(asset.url.clone())
 }
 
 fn download_uninstaller(url: &str, dest: &Path) -> Result<(), String> {
@@ -277,33 +714,23 @@ fn install_uninstaller_from_release() {
     let _ = std::fs::remove_file(&temp);
 }
 
-/// Find the rollback.exe link on a release page. The file is optional: an
-/// install without it can still roll back through the prepared script.
+/// Find the rollback.exe link from the public release page for `tag`. The file
+/// is optional: an install without it can still roll back through the prepared
+/// script.
 fn release_rollback_url(repo: &str, tag: &str) -> Result<String, String> {
-    let api = format!("https://api.github.com/repos/{repo}/releases/tags/{tag}");
-    let resp = updater_get(&api, "application/vnd.github+json")
-        .call()
-        .map_err(|e| format!("GitHub returned {e}"))?;
-    let json: serde_json::Value = resp
-        .into_json()
-        .map_err(|e| format!("could not read the GitHub answer: {e}"))?;
-    let assets = json
-        .get("assets")
-        .and_then(|v| v.as_array())
-        .ok_or_else(|| "the release has no files".to_string())?;
-    let asset = assets
+    let ua = format!("{}-updater", brand::NAME);
+    let token = updater_github_token();
+    let release = github_public::release_for_tag(repo, tag, &ua, token.as_deref())?;
+    let asset = release
+        .assets
         .iter()
         .find(|a| {
-            let name = a.get("name").and_then(|n| n.as_str()).unwrap_or("");
-            name.eq_ignore_ascii_case("rollback.exe") || name.eq_ignore_ascii_case("rollback")
+            a.name.eq_ignore_ascii_case("rollback.exe")
+                || a.name.eq_ignore_ascii_case("rollback")
+                || github_public::same_asset(&a.name, "rollback.exe")
         })
         .ok_or_else(|| "the release has no rollback.exe".to_string())?;
-    asset
-        .get("url")
-        .and_then(|u| u.as_str())
-        .or_else(|| asset.get("browser_download_url").and_then(|u| u.as_str()))
-        .map(str::to_string)
-        .ok_or_else(|| "rollback.exe has no download link".to_string())
+    Ok(asset.url.clone())
 }
 
 /// Download rollback.exe from the release that this update came from and copy
@@ -901,6 +1328,74 @@ fn log(line: &str) {
     let _ = writeln!(file, "{line}");
 }
 
+/// When running as SYSTEM, only scripts and jobs in the protected ProgramData
+/// manager folder are allowed. A user AppData script is never trusted there.
+#[cfg(windows)]
+fn running_as_system() -> bool {
+    use std::ffi::c_void;
+    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree};
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows_sys::Win32::Security::{GetTokenInformation, TokenUser};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    unsafe {
+        let mut token = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), 0x0008, &mut token) == 0 {
+            return false;
+        }
+        let mut needed = 0u32;
+        GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed);
+        let mut result = false;
+        if needed > 0 {
+            let mut buf = vec![0u8; needed as usize];
+            if GetTokenInformation(
+                token,
+                TokenUser,
+                buf.as_mut_ptr() as *mut c_void,
+                needed,
+                &mut needed,
+            ) != 0
+            {
+                let sid = *(buf.as_ptr() as *const *mut c_void);
+                let mut wide: *mut u16 = std::ptr::null_mut();
+                if ConvertSidToStringSidW(sid, &mut wide) != 0 && !wide.is_null() {
+                    let mut len = 0usize;
+                    while *wide.add(len) != 0 {
+                        len += 1;
+                    }
+                    let text = String::from_utf16_lossy(std::slice::from_raw_parts(wide, len));
+                    LocalFree(wide as *mut c_void);
+                    result = text.eq_ignore_ascii_case("S-1-5-18");
+                }
+            }
+        }
+        CloseHandle(token);
+        result
+    }
+}
+
+#[cfg(not(windows))]
+fn running_as_system() -> bool {
+    false
+}
+
+#[cfg(windows)]
+fn allowed_privileged_path(path: &Path) -> bool {
+    if !running_as_system() {
+        return true;
+    }
+    let Ok(root) = brand::machine_data_root().canonicalize() else {
+        return false;
+    };
+    path.canonicalize()
+        .map(|p| p.starts_with(&root))
+        .unwrap_or(false)
+}
+
+#[cfg(not(windows))]
+fn allowed_privileged_path(_path: &Path) -> bool {
+    true
+}
+
 /// True when this program runs with administrator rights, which is what lets
 /// it replace files in `C:\Program Files`.
 #[cfg(windows)]
@@ -1023,6 +1518,14 @@ mod window {
 
     const WIDTH: i32 = 560;
     const HEIGHT: i32 = 320;
+    const LOG_X: i32 = 404;
+    const LOG_Y: i32 = 274;
+    const LOG_W: i32 = 114;
+    const LOG_H: i32 = 26;
+
+    fn log_hit(x: i32, y: i32) -> bool {
+        x >= LOG_X && x < LOG_X + LOG_W && y >= LOG_Y && y < LOG_Y + LOG_H
+    }
 
     // Colours from PowerGuard's dark theme.
     const BG: (u8, u8, u8) = (18, 20, 28);
@@ -1040,7 +1543,7 @@ mod window {
     const INK: (u8, u8, u8) = (12, 18, 28);
 
     /// What the window shows. The paint code reads it; the loop writes it.
-    static SHOWN: Mutex<(u32, String)> = Mutex::new((0, String::new()));
+    static SHOWN: Mutex<(u32, String, String)> = Mutex::new((0, String::new(), String::new()));
     static FAILED: Mutex<bool> = Mutex::new(false);
     /// The bar eases towards the real percentage, so a step never looks stuck.
     static SMOOTH: Mutex<f32> = Mutex::new(0.0);
@@ -1164,12 +1667,30 @@ mod window {
     unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         match msg {
             WM_ERASEBKGND => 1,
-            WM_NCHITTEST => 2, // HTCAPTION: the whole card drags the window
+            WM_NCHITTEST => {
+                let x = (lp & 0xffff) as i16 as i32;
+                let y = ((lp >> 16) & 0xffff) as i16 as i32;
+                let mut rect: RECT = zeroed();
+                GetWindowRect(hwnd, &mut rect);
+                if log_hit(x - rect.left, y - rect.top) {
+                    1 // HTCLIENT: let the log button take the click
+                } else {
+                    2 // HTCAPTION: the rest of the card drags the window
+                }
+            }
+            WM_LBUTTONUP => {
+                let x = (lp & 0xffff) as i16 as i32;
+                let y = ((lp >> 16) & 0xffff) as i16 as i32;
+                if log_hit(x, y) {
+                    super::open_log();
+                }
+                0
+            }
             WM_CLOSE => 0,     // the update must finish; the window closes itself
             WM_PAINT => {
                 let mut paint: PAINTSTRUCT = zeroed();
                 let hdc = BeginPaint(hwnd, &mut paint);
-                let (percent, step) = SHOWN.lock().map(|s| s.clone()).unwrap_or_default();
+                let (percent, step, eta) = SHOWN.lock().map(|s| s.clone()).unwrap_or_default();
                 let failed = *FAILED.lock().unwrap();
                 let target = percent.min(100) as f32;
                 let eased = {
@@ -1287,7 +1808,7 @@ mod window {
                     hdc,
                     caption,
                     350,
-                    170,
+                    166,
                     168,
                     24,
                     13,
@@ -1295,6 +1816,20 @@ mod window {
                     MUTED,
                     DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
                 );
+                if !failed && percent < 100 && !eta.trim().is_empty() {
+                    text(
+                        hdc,
+                        &eta,
+                        248,
+                        186,
+                        270,
+                        20,
+                        11,
+                        600,
+                        FAINT,
+                        DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                    );
+                }
 
                 // Progress bar: rounded track and rounded accent fill.
                 let bar_x = 42;
@@ -1343,30 +1878,31 @@ mod window {
                     DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
                 );
 
-                // A quiet footer, like the app's small print.
+                // A quiet footer, with a button that opens the update log.
                 text(
                     hdc,
                     &format!("{} updater", brand::NAME),
                     42,
                     280,
-                    240,
+                    300,
                     18,
                     11,
                     400,
                     FAINT,
                     DT_LEFT | DT_SINGLELINE,
                 );
+                round_fill(hdc, LOG_X, LOG_Y, LOG_W, LOG_H, 13, PILL, Some(LINE));
                 text(
                     hdc,
-                    "Backups are kept in the backups folder",
-                    280,
-                    280,
-                    WIDTH - 322,
-                    18,
+                    "View log",
+                    LOG_X,
+                    LOG_Y,
+                    LOG_W,
+                    LOG_H,
                     11,
-                    400,
-                    FAINT,
-                    DT_RIGHT | DT_SINGLELINE,
+                    600,
+                    ACCENT,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
                 );
 
                 EndPaint(hwnd, &paint);
@@ -1385,17 +1921,71 @@ mod window {
         Some((percent.min(100), step))
     }
 
+    /// Follow either one script child or a chain worker thread.
+    enum Runner {
+        Child(Child),
+        Worker {
+            handle: Option<std::thread::JoinHandle<bool>>,
+            result: Option<bool>,
+        },
+    }
+
+    impl Runner {
+        fn poll(&mut self) -> Option<bool> {
+            match self {
+                Runner::Child(child) => child
+                    .try_wait()
+                    .ok()
+                    .flatten()
+                    .map(|status| status.success()),
+                Runner::Worker { handle, result } => {
+                    if let Some(done) = *result {
+                        return Some(done);
+                    }
+                    if handle.as_ref().map_or(true, |h| h.is_finished()) {
+                        let done = handle.take().map(|h| h.join().unwrap_or(false))?;
+                        *result = Some(done);
+                        Some(done)
+                    } else {
+                        None
+                    }
+                }
+            }
+        }
+
+        fn wait_hidden(self) -> bool {
+            match self {
+                Runner::Child(mut child) => child.wait().map(|s| s.success()).unwrap_or(false),
+                Runner::Worker { handle, .. } => handle
+                    .map(|h| h.join().unwrap_or(false))
+                    .unwrap_or(false),
+            }
+        }
+    }
+
     /// Show the window, follow the script, and close when it is over.
     pub fn run(child: Child, progress: &Path) {
-        run_inner(child, progress, true);
+        let _ = run_inner(Runner::Child(child), progress, true);
+    }
+
+    /// Follow a chained update worker and return whether it finished.
+    pub fn run_worker(worker: std::thread::JoinHandle<bool>, progress: &Path) -> bool {
+        run_inner(
+            Runner::Worker {
+                handle: Some(worker),
+                result: None,
+            },
+            progress,
+            true,
+        )
     }
 
     /// The same window for tester-updater.exe, with no log lines.
     pub fn run_demo(child: Child, progress: &Path) {
-        run_inner(child, progress, false);
+        let _ = run_inner(Runner::Child(child), progress, false);
     }
 
-    fn run_inner(mut child: Child, progress: &Path, log_events: bool) {
+    fn run_inner(mut runner: Runner, progress: &Path, log_events: bool) -> bool {
         unsafe {
             let instance = GetModuleHandleW(std::ptr::null());
             let class = wide(&format!("{}UpdateWindow", brand::slug()));
@@ -1434,17 +2024,14 @@ mod window {
             if hwnd.is_null() {
                 if log_events {
                     log("updater: Windows did not let the update window open, so it runs without one");
-                    wait_hidden(child);
-                } else {
-                    let _ = child.wait();
                 }
-                return;
+                return runner.wait_hidden();
             }
             round_window(hwnd);
             ShowWindow(hwnd, SW_SHOW);
             UpdateWindow(hwnd);
             let mut msg: MSG = zeroed();
-            let mut last: Option<(u32, String)> = None;
+            let mut last: Option<(u32, String, String)> = None;
             let mut done_at: Option<Instant> = None;
             let mut failed = false;
             let started = Instant::now();
@@ -1453,7 +2040,13 @@ mod window {
                     TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 }
-                let state = read_progress(progress).unwrap_or((0, String::new()));
+                let (percent, step) = read_progress(progress).unwrap_or((0, String::new()));
+                let eta = if done_at.is_some() {
+                    String::new()
+                } else {
+                    eta_line(percent, started.elapsed())
+                };
+                let state = (percent, step, eta);
                 if last.as_ref() != Some(&state) {
                     *SHOWN.lock().unwrap() = state.clone();
                     last = Some(state);
@@ -1461,17 +2054,14 @@ mod window {
                 // Repaint on a steady beat so the bar eases instead of jumping.
                 InvalidateRect(hwnd, std::ptr::null(), 0);
                 UpdateWindow(hwnd);
-                let exit = child.try_wait().ok().flatten();
-                if let Some(status) = exit {
-                    if !failed && status.success() {
-                        if log_events {
-                            log("updater: the script finished");
-                        }
-                    } else if !status.success() {
+                if let Some(success) = runner.poll() {
+                    if !success {
                         failed = true;
                         if log_events {
-                            log("updater: the script ended without finishing the update");
+                            log("updater: the update ended without finishing");
                         }
+                    } else if log_events && done_at.is_none() {
+                        log("updater: the script finished");
                     }
                     *FAILED.lock().unwrap() = failed;
                     // Give the window a moment to show the last step, then go.
@@ -1490,19 +2080,20 @@ mod window {
                         } else {
                             "Done. Titanium Guard is open again."
                         };
-                        *SHOWN.lock().unwrap() = (100, last_step.to_string());
+                        *SHOWN.lock().unwrap() = (100, last_step.to_string(), String::new());
                     }
                 }
                 // A script that hangs must not keep a window on screen for ever.
-                if started.elapsed() > Duration::from_secs(600) {
+                if started.elapsed() > Duration::from_secs(1800) {
                     if log_events {
-                        log("updater: the update took longer than 10 minutes, so the window closed");
+                        log("updater: the update took longer than 30 minutes, so the window closed");
                     }
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(70));
             }
             DestroyWindow(hwnd);
+            !failed
         }
     }
 }

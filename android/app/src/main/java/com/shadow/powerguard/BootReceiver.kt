@@ -16,6 +16,10 @@ class BootReceiver : BroadcastReceiver() {
         if (action != Intent.ACTION_BOOT_COMPLETED && action != Intent.ACTION_MY_PACKAGE_REPLACED) {
             return
         }
+        if (Integrity.blocked(context)) {
+            Integrity.halt(context)
+            return
+        }
         if (!Settings.get(context).startOnBoot) return
         try {
             MonitorService.start(context)

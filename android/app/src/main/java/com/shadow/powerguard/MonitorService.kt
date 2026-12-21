@@ -72,8 +72,14 @@ class MonitorService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        if (Integrity.blocked(this)) {
+            Integrity.halt(this)
+            stopSelf()
+            return
+        }
         running = true
         settings = Settings.get(this)
+        nextUpdateCheck = nextDueUpdateCheck(settings)
         Notifications.ensure(this)
         Palette.refresh(this)
         startForeground(
@@ -84,6 +90,11 @@ class MonitorService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (Integrity.blocked(this)) {
+            Integrity.halt(this)
+            stopSelf()
+            return START_NOT_STICKY
+        }
         when (intent?.action) {
             ACTION_STOP_ALARM -> finishAlarm()
             ACTION_SNOOZE -> snooze()
@@ -541,6 +552,8 @@ class MonitorService : Service() {
         val force = forceUpdateCheck
         forceUpdateCheck = false
         updateChecking = true
+        // Record every attempt, so a restart or a dashboard open keeps the wait.
+        s.updateLastCheck = now
         nextUpdateCheck = now + s.updateIntervalMinutes * 60_000L
         Thread {
             val release = Updater.check(this)
@@ -550,7 +563,6 @@ class MonitorService : Service() {
                     DebugLog.log(this, "update: ${Updater.lastError.ifBlank { "nothing newer" }}")
                     return@post
                 }
-                s.updateLastCheck = System.currentTimeMillis()
                 onUpdateFound(release, force)
             }
         }.apply { isDaemon = true }.start()
@@ -566,8 +578,7 @@ class MonitorService : Service() {
         }
         DebugLog.log(this, "update: found ${release.tag}")
         val betaFix = release.prerelease || release.tag.contains("-beta", ignoreCase = true)
-        val devTag = release.draft || release.tag.contains("dev", ignoreCase = true) ||
-            release.name.contains("dev", ignoreCase = true)
+        val devTag = release.draft || Updater.isDevTag(release.tag, release.name)
         val quietFix = s.silentFixUpdates && when {
             devTag -> s.silentFixDev && s.updateDevBeta
             betaFix -> s.silentFixBetas
@@ -708,7 +719,7 @@ class MonitorService : Service() {
                 "check-update" -> {
                     if (cmd.arg.isNotBlank()) {
                         SimpleCommands.parseDuration(cmd.arg)?.let { secs ->
-                            s.updateIntervalMinutes = (secs / 60L).toInt().coerceIn(30, 1440)
+                            s.updateIntervalMinutes = (secs / 60L).toInt().coerceIn(60, 1440)
                         }
                     }
                     forceUpdateCheck = true
@@ -716,7 +727,7 @@ class MonitorService : Service() {
                 }
                 "recheck-update" -> {
                     SimpleCommands.parseDuration(cmd.arg)?.let { secs ->
-                        s.updateIntervalMinutes = (secs / 60L).toInt().coerceIn(30, 1440)
+                        s.updateIntervalMinutes = (secs / 60L).toInt().coerceIn(60, 1440)
                     }
                     forceUpdateCheck = true
                     nextUpdateCheck = 0L
@@ -736,6 +747,13 @@ class MonitorService : Service() {
             }
         }
         kick()
+    }
+
+    /** When the next automatic check is due, from the saved last attempt. */
+    private fun nextDueUpdateCheck(s: Settings): Long {
+        val last = s.updateLastCheck
+        if (last <= 0L) return 0L
+        return last + s.updateIntervalMinutes * 60_000L
     }
 
     private fun showReading(b: Battery) {

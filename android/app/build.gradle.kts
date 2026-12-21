@@ -1,6 +1,89 @@
+import java.io.File
+import java.security.MessageDigest
+import org.jetbrains.kotlin.gradle.tasks.KotlinCompile
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
+}
+
+val appVersionCode = 56
+val appVersionName = "0.43.3"
+val expectedSigningCert = (
+    System.getenv("POWERGUARD_SIGNING_CERT_SHA256")
+        ?: (project.findProperty("powerguard.signingCertSha256") as String? ?: "")
+    ).trim().lowercase()
+
+// Keep generated source outside the synced project folder, so file-sync tools
+// cannot lock the file while Gradle rewrites it.
+val generatedIntegrityDir = file(
+    File(
+        System.getProperty("java.io.tmpdir"),
+        "powerguard-android-integrity-${projectDir.absolutePath.hashCode()}"
+    )
+)
+
+val generateIntegrityBaseline = tasks.register("generateIntegrityBaseline") {
+    val assetsDir = file("src/main/assets")
+    val outputDir = generatedIntegrityDir
+    inputs.dir(assetsDir)
+    outputs.dir(outputDir)
+    doLast {
+        fun sha256(file: File): String {
+            val md = MessageDigest.getInstance("SHA-256")
+            file.inputStream().use { input ->
+                val buffer = ByteArray(8192)
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read < 0) break
+                    md.update(buffer, 0, read)
+                }
+            }
+            return md.digest().joinToString("") { "%02x".format(it) }
+        }
+
+        val entries = assetsDir.walkTopDown()
+            .filter { it.isFile }
+            .sortedBy { it.relativeTo(assetsDir).invariantSeparatorsPath }
+            .joinToString("\n") { file ->
+                val path = file.relativeTo(assetsDir).invariantSeparatorsPath
+                "        \"$path\" to \"${sha256(file)}\","
+            }
+        val out = File(outputDir, "com/shadow/powerguard/IntegrityBaseline.kt")
+        out.parentFile.mkdirs()
+        out.writeText(
+            """
+            |package com.shadow.powerguard
+            |
+            |/** Generated from the build inputs. Do not edit. */
+            |internal object IntegrityBaseline {
+            |    const val PACKAGE_NAME = "com.shadow.powerguard"
+            |    const val VERSION_CODE = $appVersionCode
+            |    const val VERSION_NAME = "$appVersionName"
+            |    const val SIGNING_CERT_SHA256 = "$expectedSigningCert"
+            |    val ASSETS: Map<String, String> = linkedMapOf(
+            |$entries
+            |    )
+            |}
+            |""".trimMargin()
+        )
+    }
+}
+
+val releaseKeystore = System.getenv("POWERGUARD_KEYSTORE")
+val releaseStorePassword = System.getenv("POWERGUARD_STORE_PASSWORD") ?: ""
+val releaseKeyAlias = System.getenv("POWERGUARD_KEY_ALIAS") ?: "powerguard"
+val releaseKeyPassword = System.getenv("POWERGUARD_KEY_PASSWORD") ?: releaseStorePassword
+val useReleaseKeystore = !releaseKeystore.isNullOrBlank() && File(releaseKeystore).isFile
+if (!useReleaseKeystore && gradle.startParameter.taskNames.any {
+        it.contains("Release", ignoreCase = true)
+    }
+) {
+    logger.warn(
+        "PowerGuard: release build has no POWERGUARD_KEYSTORE. It will use the debug key. " +
+            "Set POWERGUARD_KEYSTORE, POWERGUARD_STORE_PASSWORD, POWERGUARD_KEY_ALIAS, " +
+            "POWERGUARD_KEY_PASSWORD and POWERGUARD_SIGNING_CERT_SHA256 before sharing a release."
+    )
 }
 
 android {
@@ -13,18 +96,40 @@ android {
         targetSdk = 34
         // The Android app has its own version, because it changes on its own
         // schedule. The release check compares this name with the GitHub tag.
-        versionCode = 54
-        versionName = "0.43.1"
+        versionCode = appVersionCode
+        versionName = appVersionName
+    }
+
+    signingConfigs {
+        if (useReleaseKeystore) {
+            create("release") {
+                storeFile = file(releaseKeystore!!)
+                storePassword = releaseStorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+            }
+        }
     }
 
     buildTypes {
         release {
-            isMinifyEnabled = false
-            // Signed with the debug key so a release APK builds without a keystore.
-            // Make your own keystore before you share the app.
-            signingConfig = signingConfigs.getByName("debug")
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro"
+            )
+            // Use a real release keystore when the build machine supplies one.
+            // The debug key remains as a local fallback for test builds only.
+            signingConfig = if (useReleaseKeystore) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
         }
     }
+
+    sourceSets["main"].java.srcDir(generatedIntegrityDir)
 
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
@@ -34,6 +139,24 @@ android {
     kotlinOptions {
         jvmTarget = "17"
     }
+
+    packaging {
+        resources {
+            excludes += setOf(
+                "META-INF/*.kotlin_module",
+                "META-INF/*.version",
+                "**/*.kotlin_metadata"
+            )
+        }
+    }
+}
+
+tasks.withType<KotlinCompile>().configureEach {
+    dependsOn(generateIntegrityBaseline)
+}
+
+tasks.named("preBuild") {
+    dependsOn(generateIntegrityBaseline)
 }
 
 dependencies {

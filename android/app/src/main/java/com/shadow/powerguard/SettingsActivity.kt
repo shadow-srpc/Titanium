@@ -54,6 +54,7 @@ class SettingsActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (!Integrity.allowed(this)) return
         if (!LockActivity.allowed(this)) return
         setContentView(R.layout.activity_settings)
         s = Settings.get(this)
@@ -67,7 +68,9 @@ class SettingsActivity : AppCompatActivity() {
             finish()
         }
         build()
-        Ui.applyWindow(this, findViewById(R.id.root))
+        val root = findViewById<View>(R.id.root)
+        Ui.applyWindow(this, root)
+        DebugUi.sync(this, root)
     }
 
     override fun onResume() {
@@ -106,6 +109,7 @@ class SettingsActivity : AppCompatActivity() {
             sound()
             appearance()
             updates()
+            debug()
             help()
             tests()
             return
@@ -127,6 +131,7 @@ class SettingsActivity : AppCompatActivity() {
         lock()
         network()
         updates()
+        debug()
         help()
         tests()
     }
@@ -953,7 +958,7 @@ class SettingsActivity : AppCompatActivity() {
             Ui.numberRow(
                 this,
                 "Check every (minutes)",
-                "Minimum 30 minutes, maximum 1440 minutes (24 hours).",
+                "Minimum 60 minutes, maximum 1440 minutes (24 hours).",
                 s.updateIntervalMinutes
             ) { s.updateIntervalMinutes = it }
         )
@@ -977,7 +982,7 @@ class SettingsActivity : AppCompatActivity() {
             Ui.switchRow(
                 this,
                 "Download dev beta updates",
-                "Show draft and dev builds. Needs a GitHub token kept on this phone for a private repository.",
+                "Include dev builds and pre-releases. A GitHub token can be kept on this phone for a private repository.",
                 s.updateDevBeta
             ) { s.updateDevBeta = it; recreate() }
         )
@@ -1115,6 +1120,56 @@ class SettingsActivity : AppCompatActivity() {
             }
         }
         addCard("Updates", rows)
+    }
+
+    private fun debug() {
+        val rows = mutableListOf<View>()
+        rows.add(
+            Ui.actionRow(
+                this,
+                "Debug mode",
+                "Show a red DEBUG MODE banner at the top of the app and allow the raw data viewer.",
+                if (s.debugMode) "Turn off" else "Turn on"
+            ) {
+                s.debugMode = !s.debugMode
+                recreate()
+            }
+        )
+        rows.add(
+            Ui.actionRow(
+                this,
+                "Raw data",
+                "Read the app's data files as stored on the phone. Encrypted files stay encrypted.",
+                "View"
+            ) {
+                if (!s.debugMode) {
+                    Toast.makeText(this, "Turn on Debug mode first.", Toast.LENGTH_SHORT).show()
+                } else {
+                    startActivity(
+                        Intent(this, DebugActivity::class.java)
+                            .putExtra(DebugActivity.EXTRA_MODE, DebugActivity.MODE_DATA)
+                    )
+                }
+            }
+        )
+        rows.add(
+            Ui.actionRow(
+                this,
+                "Raw folders and files",
+                "Browse the app's private folders and files. Tap a file to read its raw contents.",
+                "Browse"
+            ) {
+                if (!s.debugMode) {
+                    Toast.makeText(this, "Turn on Debug mode first.", Toast.LENGTH_SHORT).show()
+                } else {
+                    startActivity(
+                        Intent(this, DebugActivity::class.java)
+                            .putExtra(DebugActivity.EXTRA_MODE, DebugActivity.MODE_FILES)
+                    )
+                }
+            }
+        )
+        addCard("Debug", rows)
     }
 
     private fun help() {
@@ -1662,8 +1717,15 @@ class SettingsActivity : AppCompatActivity() {
                         recreate()
                     }
                     else -> {
-                        Vault.setPin(this, one)
-                        encryptFiles()
+                        if (Vault.setPin(this, one)) {
+                            encryptFiles()
+                        } else {
+                            Toast.makeText(
+                                this,
+                                Vault.lastError.ifBlank { "The app lock could not be set." },
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
                         recreate()
                     }
                 }
@@ -1694,7 +1756,11 @@ class SettingsActivity : AppCompatActivity() {
                     }
                     Toast.makeText(this, "The lock is off.", Toast.LENGTH_SHORT).show()
                 } else {
-                    Toast.makeText(this, "That PIN is not right.", Toast.LENGTH_LONG).show()
+                    Toast.makeText(
+                        this,
+                        Vault.lastError.ifBlank { "That PIN is not right." },
+                        Toast.LENGTH_LONG
+                    ).show()
                 }
                 recreate()
             }
@@ -1754,6 +1820,7 @@ class SettingsActivity : AppCompatActivity() {
 
     private fun checkNow() {
         Toast.makeText(this, "Checking GitHub", Toast.LENGTH_SHORT).show()
+        Settings.get(this).updateLastCheck = System.currentTimeMillis()
         Thread {
             val release = Updater.check(this)
             runOnUiThread {

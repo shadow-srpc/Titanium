@@ -12,6 +12,10 @@ Use this page to find a problem and the next step. Start with the log window if 
 
 The log often names the cause. Do not share the log without reading it first. It can contain paths and command output.
 
+The setup, update and rollback windows have a **View log** button. It opens the
+setup log for the installer and uninstaller, and `update.log` for the updater
+and rollback helper.
+
 ## Battery and alarms
 
 | Problem | Check | Fix |
@@ -65,12 +69,15 @@ See [Webhooks](webhooks.md).
 
 | Problem | Check | Fix |
 | --- | --- | --- |
-| No update appears | Draft, tag, asset, beta setting. | Publish the release. Use a newer tag. Attach `PowerGuard.exe`. |
+| No update appears | Draft, tag, asset, beta setting. | Publish the release. Use a newer tag. Attach `TitaniumGuard.exe` or `PowerGuard.exe`. |
 | 403 from GitHub | The hourly API rate limit. | Wait and try again. |
 | The install does not start | Administrator prompt. | Accept the prompt. Check the install folder permissions. |
-| The install fails | Free space and `update.log`. | Free space. Read the log. Try again. |
-| The app is still the old version | The update did not replace the file. | Quit PowerGuard and run `updater.exe` by hand. |
-| Rollback is missing | Only one earlier copy is kept. | Only the last version is offered. |
+| The install fails | Free space and `update.log`. | Free space. Press **View log** in the update window. Try again. |
+| The app is still the old version | The update did not replace the file. | Quit the app and run `updater.exe` by hand. Press **View log** to see why it stopped. |
+| Rollback fails | `update.log` and the free space. | Press **View log** in the rollback window. Check the log for the step that stopped. |
+| Installer fails | `setup.log` and disk space. | Press **View log** in the installer window. Check the log for the failed step. |
+| Startup does not work | Sign-in entry, scope and administrator rights. | Turn on **Start with Windows**, choose **All accounts on this PC** for every user, then press **Restart as administrator** if the card asks for it. Install with **All users** so the app lives in Program Files. A standard account starts normally and never gets a UAC prompt; ask an administrator to change all-account settings. For privileged actions on standard accounts without UAC, an administrator can turn on **Use the Titanium system manager**. It starts Guard as the signed-in user in the tray and handles fixed actions such as updates. |
+| Uninstaller fails | `setup.log` and whether the app is still open. | Press **View log** in the uninstaller window. Close the app and run the uninstaller as administrator. |
 
 See [Updates](updates.md) and [UPDATING.md](../UPDATING.md).
 

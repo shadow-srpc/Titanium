@@ -24,8 +24,7 @@ import java.util.Locale
  * for each file text, then OK records it so it does not show again.
  */
 object MessageSystem {
-    private const val REPO = "shadow-srpc/Titanium"
-    private const val BRANCH = "main"
+    private const val BRANCH = "HEAD"
     private const val PREF = "powerguard"
     private const val KEY_SHOWN = "meta_message_shown_sha"
     private const val KEY_PENDING_TEXT = "meta_pending_message_text"
@@ -258,7 +257,7 @@ object MessageSystem {
             connection.requestMethod = "GET"
             connection.connectTimeout = 8000
             connection.readTimeout = 8000
-            connection.instanceFollowRedirects = true
+            connection.instanceFollowRedirects = false
             connection.setRequestProperty("User-Agent", "PowerGuard-Android")
             if (token.isNotBlank()) {
                 connection.setRequestProperty("Authorization", "Bearer $token")
@@ -282,12 +281,13 @@ object MessageSystem {
             return Outcome(false, status, fallbackMs, false)
         }
         val token = settings.githubToken.trim()
+        val repository = Updater.repo(settings)
         val names = listOf("message.md", "message.txt")
         var chosenFile: String? = null
         var text: String? = null
         var lastError = ""
         for (name in names) {
-            val url = "https://raw.githubusercontent.com/$REPO/$BRANCH/$name"
+            val url = "https://raw.githubusercontent.com/$repository/$BRANCH/$name"
             try {
                 val got = rawGet(url, token)
                 if (got.code == 200) {

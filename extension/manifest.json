@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Titanium Guard Battery Alerts",
-  "version": "0.43.1",
-  "version_name": "0.43.1",
+  "version": "0.43.3",
+  "version_name": "0.43.3",
   "description": "Battery status, analytics, logs, settings, alerts, blue appearance and glass modes.",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAyXeyChuSfX3W9EVfQ/oW350F5Q2x3WZnyPczm9436TopJqSS+5FAt1Aotarz4FTUF2vAG+DRRnm7QJ1jBu287I+8kWmK4SBK+L8cNSu3knTOmWIelZu9r1ro5UEMtb5zZEzjSdv2fgNVRp/fTrlSMrut1iaV5ImphxY8wh8kGsv/vTApfbiZwO2sCpRqF5rgVBXMIQ6en/miD6tngvE0iX8REW3tbbntEg2vVyz855oSWn8JRoekfGzQJHXAdgoRaBs69Gwsb+UuBt+LCbmYOD0f55xx2zVGewyjp9yyC/DWbKWr5QTCs+j5rjQE8rw4rKKV54Py54zZTMSn0XJbtwIDAQAB",
   "permissions": ["nativeMessaging", "notifications", "storage", "alarms", "scripting", "activeTab"],

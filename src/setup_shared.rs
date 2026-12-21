@@ -29,24 +29,49 @@ pub fn is_per_user_install() -> bool {
     crate::brand::same_dir(&install_dir(), &crate::brand::user_install_dir())
 }
 
-/// Give the current Windows account write access inside the machine-wide
-/// install folder, so app updates and installs can replace files later without
-/// another administrator prompt.
-pub fn grant_user_write_access(dir: &Path) {
-    if is_per_user_install() {
-        return;
+/// Lock a machine-wide folder to SYSTEM, Administrators and read-only Users.
+/// Normal accounts must never be able to replace a program that a SYSTEM
+/// manager can start.
+pub fn lock_down_folder(dir: &Path) {
+    let root = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let icacls = root.join("System32").join("icacls.exe");
+    // Reset first so stale explicit grants (including per-user Modify from older
+    // builds) are removed. Then set the fixed read-only ACL for normal users.
+    let mut reset = Command::new(&icacls);
+    reset.arg(dir).args(["/reset", "/T", "/C"]);
+    let mut command = Command::new(&icacls);
+    command
+        .arg(dir)
+        .args(["/inheritance:r", "/grant:r"])
+        .arg("*S-1-5-18:(OI)(CI)F")
+        .arg("*S-1-5-32-544:(OI)(CI)F")
+        .arg("*S-1-5-32-545:(OI)(CI)RX")
+        .args(["/T", "/C"]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        reset.creation_flags(0x0800_0000);
+        command.creation_flags(0x0800_0000);
     }
-    if let Ok(user) = std::env::var("USERNAME") {
-        ignore(
-            "icacls.exe",
-            &[
-                &dir.to_string_lossy(),
-                "/grant",
-                &format!("{user}:(OI)(CI)M"),
-                "/T",
-                "/C",
-            ],
-        );
+    let _ = reset.status();
+    let _ = command.status();
+}
+
+/// Protect the machine-wide manager folder. Standard accounts can read status
+/// files but cannot add tasks, logs, scripts or update jobs there.
+pub fn lock_down_machine_root() {
+    let dir = crate::brand::machine_data_root();
+    let _ = fs::create_dir_all(&dir);
+    lock_down_folder(&dir);
+}
+
+/// Keep the old name as a safe alias for older call sites. It no longer grants
+/// any account write access.
+pub fn grant_user_write_access(dir: &Path) {
+    if !is_per_user_install() {
+        lock_down_folder(dir);
     }
 }
 
@@ -86,6 +111,91 @@ pub fn icon_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
 pub const APP_NAME: &str = crate::brand::NAME;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// The setup and uninstall log. It is in the same logs folder as the app's
+/// logs, so the setup buttons and the app's log folder open the same place.
+pub fn setup_log_path() -> PathBuf {
+    crate::brand::logs_dir().join("setup.log")
+}
+
+pub fn setup_log(line: impl AsRef<str>) {
+    let path = setup_log_path();
+    if let Some(dir) = path.parent() {
+        let _ = fs::create_dir_all(dir);
+    }
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(&path) {
+        use std::io::Write;
+        let _ = writeln!(file, "[{stamp}] {}", line.as_ref());
+    }
+}
+
+/// Open the setup log in the default text viewer. Created first if it does not
+/// exist yet, so the button always opens something useful.
+pub fn open_setup_log() -> bool {
+    let path = setup_log_path();
+    if !path.is_file() {
+        setup_log("log opened before any setup action");
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        let verb = wide("open");
+        let file = wide(&path.to_string_lossy());
+        let result = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                verb.as_ptr(),
+                file.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        return result as isize > 32;
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// True when a program file contains this version string. The local files are
+/// used when they match the installer; an older local file is replaced by the
+/// current release from GitHub when the network is available.
+fn binary_mentions_version(path: &Path, version: &str) -> bool {
+    let Ok(bytes) = fs::read(path) else {
+        return false;
+    };
+    let cont = |b: u8| b.is_ascii_alphanumeric() || b == b'.' || b == b'-';
+    let found = |needle: &[u8]| {
+        !needle.is_empty()
+            && bytes.windows(needle.len()).enumerate().any(|(i, w)| {
+                if w != needle {
+                    return false;
+                }
+                let before = i.checked_sub(1).and_then(|j| bytes.get(j)).copied();
+                let after = bytes.get(i + needle.len()).copied();
+                before.map_or(true, |b| !cont(b) || b == b'v' || b == b'V')
+                    && after.map_or(true, |b| !cont(b))
+            })
+    };
+    if found(version.as_bytes()) {
+        return true;
+    }
+    let mut wide_needle = Vec::with_capacity(version.len() * 2);
+    for unit in version.encode_utf16() {
+        wide_needle.extend_from_slice(&unit.to_le_bytes());
+    }
+    bytes
+        .windows(wide_needle.len())
+        .any(|w| w == wide_needle.as_slice())
+}
+
 fn uninstall_key() -> String {
     format!(
         r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{}",
@@ -107,11 +217,46 @@ pub fn install_dir() -> PathBuf {
     }
 }
 
+fn system32_tool(name: &str) -> PathBuf {
+    let root = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    root.join("System32").join(name)
+}
+
+fn system_task_query_present() -> bool {
+    let out = Command::new(system32_tool("schtasks.exe"))
+        .args([
+            "/query",
+            "/tn",
+            &crate::brand::system_task_name(),
+            "/xml",
+        ])
+        .output();
+    match out {
+        Ok(o) => o.status.success(),
+        Err(_) => false,
+    }
+}
+
+/// True when the restricted SYSTEM manager task may be registered. A standard
+/// account may not be allowed to query the task, so the protected marker also
+/// counts when deciding that the uninstaller needs administrator rights.
+pub fn system_task_present() -> bool {
+    system_task_query_present()
+        || crate::brand::machine_data_root()
+            .join("system-task.txt")
+            .is_file()
+}
+
 /// True when removing the program needs administrator rights (the machine-wide
 /// Program Files folder cannot be written by this account).
 pub fn needs_admin_to_uninstall() -> bool {
     if is_admin() {
         return false;
+    }
+    if system_task_present() {
+        return true;
     }
     let dir = install_dir();
     if !dir.exists() {
@@ -491,6 +636,7 @@ pub struct Sources {
     pub calculator: Option<PathBuf>,
     pub player: Option<PathBuf>,
     pub photos: Option<PathBuf>,
+    pub pack: Option<PathBuf>,
 }
 
 /// Extra suite apps the installer was asked to fetch.
@@ -500,6 +646,7 @@ pub struct ExtraApps {
     pub calculator: bool,
     pub player: bool,
     pub photos: bool,
+    pub pack: bool,
 }
 
 pub fn resolve_sources(
@@ -518,18 +665,44 @@ pub fn resolve_sources(
     .map(|name| source_dir.join(name))
     .find(|path| path.exists())
     .unwrap_or_else(|| source_dir.join(crate::brand::EXE));
+    let local_name = local_app
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| crate::brand::EXE.to_string());
     let app = if local_app.exists() {
-        progress(
-            0.03,
-            format!(
-                "Using {} from this folder",
-                local_app
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_else(|| crate::brand::EXE.to_string())
-            ),
-        );
-        local_app
+        if binary_mentions_version(&local_app, VERSION) {
+            progress(0.03, format!("Using {} from this folder", local_name));
+            setup_log(format!("using local app {}", local_app.display()));
+            local_app
+        } else {
+            progress(
+                0.04,
+                format!(
+                    "{} in this folder is not version {}, asking GitHub for the current release",
+                    local_app
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| crate::brand::EXE.to_string()),
+                    VERSION
+                ),
+            );
+            setup_log(format!(
+                "local app {} is not version {}, trying GitHub",
+                local_app.display(),
+                VERSION
+            ));
+            match download_core(progress) {
+                Ok(downloaded) => downloaded,
+                Err(e) => {
+                    progress(
+                        0.05,
+                        format!("Could not download version {VERSION}: {e}. Using {local_name} from this folder"),
+                    );
+                    setup_log(format!("download of current app failed: {e}; using local {}", local_app.display()));
+                    local_app
+                }
+            }
+        }
     } else {
         progress(
             0.05,
@@ -555,7 +728,9 @@ pub fn resolve_sources(
     .iter()
     .map(|name| source_dir.join(name))
     .find(|path| path.exists());
-    let uninstaller = if let Some(local_uninstaller) = local_uninstaller {
+    let uninstaller = if let Some(local_uninstaller) = local_uninstaller
+        .filter(|path| binary_mentions_version(path, VERSION))
+    {
         progress(
             0.33,
             format!(
@@ -566,16 +741,18 @@ pub fn resolve_sources(
                     .unwrap_or_else(|| "uninstaller.exe".to_string())
             ),
         );
+        setup_log(format!("using local uninstaller {}", local_uninstaller.display()));
         local_uninstaller
     } else {
-        // No uninstaller shipped along: the installed copy of this installer
-        // recognises its own filename and behaves as the uninstaller.
+        // No current uninstaller shipped along: the installed copy of this
+        // installer recognises its own filename and behaves as the uninstaller.
         let me = std::env::current_exe().map_err(|e| format!("cannot find my own path: {e}"))?;
         progress(
             0.34,
-            "uninstaller.exe is not next to the installer, so this file will serve as the uninstaller"
+            "No current uninstaller is next to the installer, so this installer will serve as the uninstaller"
                 .to_string(),
         );
+        setup_log("no current uninstaller beside installer; using installer itself as uninstaller.exe");
         me
     };
     let manager = resolve_extra(
@@ -637,6 +814,17 @@ pub fn resolve_sources(
     } else {
         None
     };
+    let pack = if extras.pack {
+        Some(resolve_extra(
+            source_dir,
+            &["TitaniumPack.exe", "Titanium Pack.exe", "titaniumpack.exe"],
+            "TitaniumPack.exe",
+            0.41,
+            progress,
+        )?)
+    } else {
+        None
+    };
     Ok(Sources {
         app,
         uninstaller,
@@ -645,6 +833,7 @@ pub fn resolve_sources(
         calculator,
         player,
         photos,
+        pack,
     })
 }
 
@@ -654,71 +843,80 @@ fn resolve_extra(
     source_dir: &Path,
     local_names: &[&str],
     asset_names: &str,
-    _at: f32,
+    at: f32,
     progress: &mut dyn FnMut(f32, String),
 ) -> Result<PathBuf, String> {
-    if let Some(local) = local_names
+    let local = local_names
         .iter()
         .map(|name| source_dir.join(name))
-        .find(|path| path.is_file())
-    {
+        .find(|path| path.is_file());
+    if let Some(local) = local {
+        if binary_mentions_version(&local, VERSION) {
+            progress(
+                at,
+                format!(
+                    "Using {} from this folder",
+                    local
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| asset_names.to_string())
+                ),
+            );
+            setup_log(format!("using local {asset_names}: {}", local.display()));
+            return Ok(local);
+        }
         progress(
-            0.36,
-            format!(
-                "Using {} from this folder",
-                local
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_else(|| asset_names.to_string())
-            ),
+            at,
+            format!("{asset_names} in this folder is not version {VERSION}, asking GitHub"),
         );
-        return Ok(local);
+        setup_log(format!(
+            "local {asset_names} is not version {VERSION}, trying GitHub: {}",
+            local.display()
+        ));
+        return match download_named_asset(&[asset_names], asset_names, progress) {
+            Ok(downloaded) => Ok(downloaded),
+            Err(e) => {
+                progress(
+                    at,
+                    format!("Could not download {asset_names}: {e}. Using the local copy"),
+                );
+                setup_log(format!("download of {asset_names} failed: {e}; using local {}", local.display()));
+                Ok(local)
+            }
+        };
     }
-    progress(0.36, format!("{asset_names} is not next to the installer, asking GitHub"));
+    progress(at, format!("{asset_names} is not next to the installer, asking GitHub"));
     download_named_asset(&[asset_names], asset_names, progress)
 }
 
 /// Download one named `.exe` asset from the latest release into the temp folder.
+/// This reads the public github.com release pages only, not the API.
 fn download_named_asset(
     names: &[&str],
     save_as: &str,
     progress: &mut dyn FnMut(f32, String),
 ) -> Result<PathBuf, String> {
-    let url = format!("https://api.github.com/repos/{UPDATE_REPO}/releases/latest");
-    let resp = ureq::get(&url)
-        .set("User-Agent", &format!("{}-setup", crate::brand::NAME))
-        .set("Accept", "application/vnd.github+json")
-        .call()
-        .map_err(|e| match e {
-            ureq::Error::Status(c, _) => format!("GitHub returned HTTP {c} for {UPDATE_REPO}."),
-            ureq::Error::Transport(t) => format!("Network error: {t}"),
-        })?;
-    let json: serde_json::Value = resp
-        .into_json()
-        .map_err(|e| format!("cannot read the GitHub answer: {e}"))?;
-    let tag = json["tag_name"].as_str().unwrap_or("latest").to_string();
-    let assets = json["assets"]
-        .as_array()
-        .ok_or("the latest release has no files")?;
-    let asset = assets
+    let ua = format!("{}-setup", crate::brand::NAME);
+    let token = std::env::var("GITHUB_TOKEN").ok();
+    let tag = crate::github_public::latest_tag(UPDATE_REPO, &ua, token.as_deref())
+        .map_err(|e| format!("{e} ({UPDATE_REPO})"))?;
+    let release = crate::github_public::release_for_tag(UPDATE_REPO, &tag, &ua, token.as_deref())?;
+    let asset = release
+        .assets
         .iter()
         .find(|a| {
-            a["name"]
-                .as_str()
-                .map(|n| names.iter().any(|w| n.eq_ignore_ascii_case(w)))
-                .unwrap_or(false)
+            names
+                .iter()
+                .any(|w| crate::github_public::same_asset(&a.name, w))
         })
         .ok_or_else(|| format!("release {tag} has no {save_as}"))?;
-    let download_url = asset["url"]
-        .as_str()
-        .ok_or("the release file has no download link")?;
     let dest = std::env::temp_dir().join(format!(
         "{}-{}-{}",
         crate::brand::slug(),
         save_as.trim_end_matches(".exe"),
         tag.trim_start_matches(['v', 'V'])
     ));
-    download_asset(download_url, &dest, progress)?;
+    download_asset(&asset.url, &dest, progress)?;
     let size = fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
     if size < 100_000 || !fs::read(&dest).map(|b| b.starts_with(b"MZ")).unwrap_or(false) {
         let _ = fs::remove_file(&dest);
@@ -751,58 +949,39 @@ fn is_fallback_app_asset(name: &str) -> bool {
 }
 
 fn download_core(progress: &mut dyn FnMut(f32, String)) -> Result<PathBuf, String> {
-    let url = format!("https://api.github.com/repos/{UPDATE_REPO}/releases/latest");
+    let ua = format!("{}-setup", crate::brand::NAME);
+    let token = std::env::var("GITHUB_TOKEN").ok();
     progress(0.06, "Asking GitHub for the latest release".to_string());
-    let resp = ureq::get(&url)
-        .set("User-Agent", &format!("{}-setup", crate::brand::NAME))
-        .set("Accept", "application/vnd.github+json")
-        .call()
-        .map_err(|e| match e {
-            ureq::Error::Status(c, _) => format!("GitHub returned HTTP {c} for {UPDATE_REPO}."),
-            ureq::Error::Transport(t) => format!("Network error: {t}"),
-        })?;
-    let json: serde_json::Value = resp
-        .into_json()
-        .map_err(|e| format!("cannot read the GitHub answer: {e}"))?;
-    let tag = json["tag_name"].as_str().unwrap_or("latest").to_string();
+    let tag = crate::github_public::latest_tag(UPDATE_REPO, &ua, token.as_deref())
+        .map_err(|e| format!("{e} ({UPDATE_REPO})"))?;
     if is_beta_tag(&tag) {
         return Err(format!(
             "The latest release, {tag}, is a beta. Publish a normal release before using the installer."
         ));
     }
-    let assets = json["assets"]
-        .as_array()
-        .ok_or("the latest release has no files")?;
-    let named = |asset: &&serde_json::Value, name: &str| {
-        asset["name"]
-            .as_str()
-            .map(|n| n.eq_ignore_ascii_case(name))
-            .unwrap_or(false)
+    let release = crate::github_public::release_for_tag(UPDATE_REPO, &tag, &ua, token.as_deref())?;
+    let assets = &release.assets;
+    let named = |name: &str| {
+        assets
+            .iter()
+            .find(|a| crate::github_public::same_asset(&a.name, name))
     };
-    let asset = assets
-        .iter()
-        .find(|a| named(a, crate::brand::EXE))
-        .or_else(|| assets.iter().find(|a| named(a, crate::brand::APP_NAME_EXE)))
-        .or_else(|| assets.iter().find(|a| named(a, "powerguard.exe")))
+    let asset = named(crate::brand::EXE)
+        .or_else(|| named(crate::brand::APP_NAME_EXE))
+        .or_else(|| named("powerguard.exe"))
         .or_else(|| {
-            assets.iter().find(|a| {
-                a["name"]
-                    .as_str()
-                    .map(is_fallback_app_asset)
-                    .unwrap_or(false)
-            })
+            assets
+                .iter()
+                .find(|a| is_fallback_app_asset(&a.name))
         })
         .ok_or_else(|| format!("release {tag} has no {}", crate::brand::EXE))?;
-    let download_url = asset["url"]
-        .as_str()
-        .ok_or("the release file has no download link")?;
     let dest = std::env::temp_dir().join(format!(
         "{}-{}.exe",
         crate::brand::slug(),
         tag.trim_start_matches(['v', 'V'])
     ));
     progress(0.10, format!("Downloading {} {tag}", crate::brand::NAME));
-    download_asset(download_url, &dest, progress)?;
+    download_asset(&asset.url, &dest, progress)?;
     let size = fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
     if size < 1_000_000 {
         let _ = fs::remove_file(&dest);
@@ -820,7 +999,7 @@ fn download_asset(
     use std::io::{Read, Write};
     let resp = ureq::get(url)
         .set("User-Agent", &format!("{}-setup", crate::brand::NAME))
-        // The asset API answers with the binary only when asked for it.
+        // The public asset links redirect to the file; ureq follows them.
         .set("Accept", "application/octet-stream")
         .call()
         .map_err(|e| match e {
@@ -874,6 +1053,7 @@ pub struct InstallOptions {
     pub install_calculator: bool,
     pub install_player: bool,
     pub install_photos: bool,
+    pub install_pack: bool,
 }
 
 impl Default for InstallOptions {
@@ -888,6 +1068,7 @@ impl Default for InstallOptions {
             install_calculator: false,
             install_player: false,
             install_photos: false,
+            install_pack: false,
         }
     }
 }
@@ -1018,6 +1199,7 @@ pub fn plan(opts: &InstallOptions) -> Vec<String> {
         ),
         (opts.install_player, "Titanium Player", crate::brand::PLAYER_DIR, crate::brand::PLAYER_EXE),
         (opts.install_photos, "Titanium Photos", crate::brand::PHOTOS_DIR, crate::brand::PHOTOS_EXE),
+        (opts.install_pack, "Titanium Pack", crate::brand::PACK_DIR, crate::brand::PACK_EXE),
     ] {
         if wanted {
             lines.push(format!(
@@ -1040,7 +1222,12 @@ fn copy_optional_helper(app_src: &Path, uninstaller_src: &Path, dir: &Path, name
         uninstaller_src.parent().map(|p| p.join(name)),
     ];
     if let Some(src) = candidates.into_iter().flatten().find(|p| p.is_file()) {
-        let _ = copy_retrying(&src, &dir.join(name));
+        match copy_retrying(&src, &dir.join(name)) {
+            Ok(()) => setup_log(format!("copied {name} from {}", src.display())),
+            Err(e) => setup_log(format!("could not copy {name} from {}: {e}", src.display())),
+        }
+    } else {
+        setup_log(format!("{name} was not beside the installer or app; it can be restored by the updater"));
     }
 }
 
@@ -1128,6 +1315,7 @@ pub fn install(
         None,
         None,
         None,
+        None,
         opts,
         progress,
     )
@@ -1142,13 +1330,23 @@ pub fn install_with_sources(
     calculator_src: Option<&Path>,
     player_src: Option<&Path>,
     photos_src: Option<&Path>,
+    pack_src: Option<&Path>,
     opts: &InstallOptions,
     progress: &mut dyn FnMut(f32, String),
 ) -> Result<(), String> {
     progress(0.35, "Checking the files to install".to_string());
+    setup_log(format!(
+        "install started: {} {} for {} -> {}",
+        APP_NAME,
+        VERSION,
+        if is_per_user_install() { "this user" } else { "all users" },
+        install_dir().display()
+    ));
     for (path, name) in [(app_src, crate::brand::EXE), (uninstaller_src, "uninstaller.exe")] {
         if !path.exists() {
-            return Err(format!("{name} is missing ({})", path.display()));
+            let message = format!("{name} is missing ({})", path.display());
+            setup_log(format!("install failed: {message}"));
+            return Err(message);
         }
     }
 
@@ -1223,8 +1421,21 @@ pub fn install_with_sources(
             progress,
         )?;
     }
+    if opts.install_pack {
+        install_app_to_folder(
+            &dir,
+            pack_src,
+            crate::brand::PACK_DIR,
+            crate::brand::PACK_EXE,
+            "Titanium Pack",
+            0.748,
+            progress,
+        )?;
+    }
 
+    copy_optional_helper(app_src, uninstaller_src, &dir, "updater.exe");
     copy_optional_helper(app_src, uninstaller_src, &dir, "rollback.exe");
+    copy_optional_helper(app_src, uninstaller_src, &dir, crate::brand::MANAGER_EXE);
 
     install_payload()?;
     progress(
@@ -1232,23 +1443,13 @@ pub fn install_with_sources(
         format!("Copied {} payload files", crate::payload::file_count()),
     );
 
-    // Let this user replace the exe later, so the app's own updater keeps
-    // working without an administrator prompt on every update. A per-user
-    // install already belongs to this account.
+    // A machine-wide install belongs to SYSTEM and Administrators only.
+    // Normal accounts keep read access, so they cannot replace an executable
+    // that the SYSTEM manager may start.
     if !is_per_user_install() {
-        if let Ok(user) = std::env::var("USERNAME") {
-            ignore(
-                "icacls.exe",
-                &[
-                    &dir.to_string_lossy(),
-                    "/grant",
-                    &format!("{user}:(OI)(CI)M"),
-                    "/T",
-                    "/C",
-                ],
-            );
-            progress(0.78, "Granted this user write access for in-app updates".to_string());
-        }
+        lock_down_folder(&dir);
+        lock_down_machine_root();
+        progress(0.78, "Locked the install folder to administrators".to_string());
     }
 
     if opts.browser_extension {
@@ -1294,6 +1495,7 @@ pub fn install_with_sources(
         ),
         (opts.install_player, "Titanium Player", crate::brand::PLAYER_DIR, crate::brand::PLAYER_EXE),
         (opts.install_photos, "Titanium Photos", crate::brand::PHOTOS_DIR, crate::brand::PHOTOS_EXE),
+        (opts.install_pack, "Titanium Pack", crate::brand::PACK_DIR, crate::brand::PACK_EXE),
     ] {
         if wanted {
             let path = dir.join(folder).join(exe);
@@ -1309,6 +1511,12 @@ pub fn install_with_sources(
         let _ = Command::new(app_exe()).spawn();
         progress(0.99, format!("Started {}", crate::brand::NAME));
     }
+    setup_log(format!(
+        "install finished: {} {} in {}",
+        APP_NAME,
+        VERSION,
+        dir.display()
+    ));
     progress(1.0, "Installed".to_string());
     Ok(())
 }
@@ -1367,7 +1575,9 @@ pub fn install_self(
     })?;
     progress(0.60, format!("Copied {}", crate::brand::EXE));
 
+    copy_optional_helper(&me, &me, &dir, "updater.exe");
     copy_optional_helper(&me, &me, &dir, "rollback.exe");
+    copy_optional_helper(&me, &me, &dir, crate::brand::MANAGER_EXE);
 
     install_payload()?;
     progress(
@@ -1375,23 +1585,11 @@ pub fn install_self(
         format!("Copied {} payload files", crate::payload::file_count()),
     );
 
-    // Let this user replace the exe later, so the app's own updater keeps
-    // working without an administrator prompt on every update. A per-user
-    // install already belongs to this account.
+    // A machine-wide install belongs to SYSTEM and Administrators only.
     if !is_per_user_install() {
-        if let Ok(user) = std::env::var("USERNAME") {
-            ignore(
-                "icacls.exe",
-                &[
-                    &dir.to_string_lossy(),
-                    "/grant",
-                    &format!("{user}:(OI)(CI)M"),
-                    "/T",
-                    "/C",
-                ],
-            );
-            progress(0.78, "Granted this user write access for in-app updates".to_string());
-        }
+        lock_down_folder(&dir);
+        lock_down_machine_root();
+        progress(0.78, "Locked the install folder to administrators".to_string());
     }
 
     if opts.browser_extension {
@@ -1443,6 +1641,11 @@ pub fn uninstall(
     progress: &mut dyn FnMut(f32, String),
 ) -> Result<(), String> {
     let dir = install_dir();
+    setup_log(format!(
+        "uninstall started: {APP_NAME} {} from {} (keep settings: {keep_settings})",
+        VERSION,
+        dir.display()
+    ));
     progress(0.05, format!("Removing {APP_NAME} from {}", dir.display()));
 
     ignore("taskkill.exe", &["/IM", crate::brand::EXE, "/F"]);
@@ -1451,6 +1654,7 @@ pub fn uninstall(
         crate::brand::CALCULATOR_EXE,
         crate::brand::PLAYER_EXE,
         crate::brand::PHOTOS_EXE,
+        crate::brand::PACK_EXE,
         crate::brand::MANAGER_EXE,
     ] {
         ignore("taskkill.exe", &["/IM", exe, "/F"]);
@@ -1464,6 +1668,7 @@ pub fn uninstall(
         crate::brand::CALCULATOR_DIR,
         crate::brand::PLAYER_DIR,
         crate::brand::PHOTOS_DIR,
+        crate::brand::PACK_DIR,
     ] {
         remove_app_shortcuts(folder);
         let _ = fs::remove_dir_all(dir.join(folder));
@@ -1507,6 +1712,30 @@ pub fn uninstall(
         "schtasks.exe",
         &["/delete", "/tn", crate::brand::NAME, "/f"],
     );
+    let system_task = crate::brand::system_task_name();
+    let delete = Command::new(system32_tool("schtasks.exe"))
+        .args(["/delete", "/tn", &system_task, "/f"])
+        .output();
+    if system_task_query_present() {
+        let reason = delete
+            .ok()
+            .map(|o| {
+                let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                if err.is_empty() {
+                    String::from_utf8_lossy(&o.stdout).trim().to_string()
+                } else {
+                    err
+                }
+            })
+            .unwrap_or_default();
+        return Err(format!(
+            "The SYSTEM manager task could not be removed. Run the uninstaller as administrator and try again. {reason}"
+        ));
+    }
+    let machine_root = crate::brand::machine_data_root();
+    let _ = fs::remove_file(machine_root.join("system-task.txt"));
+    let _ = fs::remove_dir_all(machine_root.join("Manager"));
+    let _ = fs::remove_dir_all(machine_root.join("System"));
 
     // A running copy would make this fail; taskkill above closes it, but give
     // it a moment, and report a real error instead of claiming success.
@@ -1535,35 +1764,48 @@ pub fn uninstall(
     // this process to exit, deletes uninstaller.exe, keeps retrying until it
     // is gone, then removes the now-empty install folder.
     let uninstaller = uninstaller_exe();
-    let script_path = std::env::temp_dir().join("powerguard-uninstall.cmd");
+    // An elevated uninstaller writes its helper in protected ProgramData, not
+    // in a folder that the standard user could edit before it runs.
+    let script_dir = if is_admin() {
+        let protected = crate::brand::machine_data_root().join("uninstall");
+        let _ = fs::create_dir_all(&protected);
+        lock_down_folder(&protected);
+        protected
+    } else {
+        std::env::temp_dir()
+    };
+    let script_path = script_dir.join("powerguard-uninstall.cmd");
+    let log_path = script_dir.join("powerguard-uninstall.log");
     let script = format!(
         "@echo off\r\n\
-         set log=\"%TEMP%\\powerguard-uninstall.log\"\r\n\
-         echo removed at %DATE% %TIME% > %log%\r\n\
+         set log=\"{log}\"\r\n\
+         echo removed at %DATE% %TIME% > \"%log%\"\r\n\
          set tries=0\r\n\
          :wait\r\n\
          ping -n 2 127.0.0.1 >nul 2>&1\r\n\
-         del /f /q \"{file}\" >> %log% 2>&1\r\n\
+         del /f /q \"{file}\" >> \"%log%\" 2>&1\r\n\
          if not exist \"{file}\" goto sweep\r\n\
          set /a tries+=1\r\n\
          if %tries% lss 30 goto wait\r\n\
          :sweep\r\n\
-         attrib -r -h -s /s /d \"{dir}\\*\" >> %log% 2>&1\r\n\
+         attrib -r -h -s /s /d \"{dir}\\*\" >> \"%log%\" 2>&1\r\n\
          set tries=0\r\n\
          :wipe\r\n\
-         rmdir /s /q \"{dir}\" >> %log% 2>&1\r\n\
+         rmdir /s /q \"{dir}\" >> \"%log%\" 2>&1\r\n\
          if not exist \"{dir}\" goto done\r\n\
          set /a tries+=1\r\n\
          if %tries% lss 30 goto wipe\r\n\
          :done\r\n\
-         echo finished %DATE% %TIME% >> %log%\r\n\
+         echo finished %DATE% %TIME% >> \"%log%\"\r\n\
          del /f /q \"%~f0\" >nul 2>&1\r\n",
+        log = log_path.display(),
         file = uninstaller.display(),
         dir = dir.display()
     );
     fs::write(&script_path, script)
         .map_err(|e| format!("cannot write the cleanup script: {e}"))?;
     spawn_detached("cmd.exe", &["/c", &script_path.to_string_lossy()]);
+    setup_log(format!("uninstall finished: cleanup script {}", script_path.display()));
     progress(0.95, "Finishing up".to_string());
     progress(1.0, "Uninstalled".to_string());
     Ok(())

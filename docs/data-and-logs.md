@@ -22,7 +22,8 @@ The folder is local. It is not synced to a server.
 | `data\payload-files.txt` | The list of files the running build ships. |
 | `logs\powerguard-YYYY-MM-DD.log` | The daily debug log. |
 | `logs\remote-commands.log` | Each command-file run, its output and its exit code. |
-| `logs\update.log` | Each step of an update. |
+| `logs\update.log` | Each step of an update or rollback. |
+| `logs\setup.log` | Each step of the installer and uninstaller. |
 | `commands\ran-<commit>.txt` | The note that a commit's commands ran. |
 | `reports\bug-<date>.txt` | A cached bug report that GitHub has not accepted yet. |
 | `update\` | Staged update files and the progress file. |
@@ -47,7 +48,7 @@ The default retention is 48 hours. Change it in **Settings > System > Debug log*
 
 **Open log window** shows the newest 600 lines. You can filter on any text and copy the visible lines. It reads the same files, so it writes nothing extra.
 
-`update.log` records the update helper's steps. `remote-commands.log` records command output. Treat both as sensitive: they can contain paths or output from your scripts.
+`update.log` records the update and rollback helper's steps. `setup.log` records the installer and uninstaller steps. The updater, rollback, installer and uninstaller windows each have a **View log** button. `remote-commands.log` records command output. Treat all of them as sensitive: they can contain paths or output from your scripts.
 
 ## Retention
 

@@ -56,6 +56,7 @@ class RemindersActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (!Integrity.allowed(this)) return
         if (!LockActivity.allowed(this)) return
         setContentView(R.layout.activity_reminders)
         content = findViewById(R.id.reminderContent)
@@ -108,7 +109,9 @@ class RemindersActivity : AppCompatActivity() {
     private fun show() {
         buildMonth()
         buildDayList()
-        Ui.applyAccessibility(findViewById(R.id.root), this)
+        val root = findViewById<View>(R.id.root)
+        Ui.applyAccessibility(root, this)
+        DebugUi.sync(this, root)
     }
 
     private fun buildMonth() {

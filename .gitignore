@@ -42,3 +42,5 @@ ai-read-this.txt
 
 *.ps1
 check-repo.ps1 #DO NOT REMOVE
+*.cfg* #keep this
+AGENTS.md

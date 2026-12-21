@@ -14,6 +14,53 @@ mod brand;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 
+/// The update and rollback log, shared with the app and the scripts.
+fn log_path() -> PathBuf {
+    brand::data_root().join("logs").join("update.log")
+}
+
+fn ensure_log_file() -> PathBuf {
+    let path = log_path();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if !path.is_file() {
+        let _ = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path);
+    }
+    path
+}
+
+#[cfg(windows)]
+fn open_log() {
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    let path = ensure_log_file();
+    let verb: Vec<u16> = "open\0".encode_utf16().collect();
+    let file: Vec<u16> = path
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            file.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn open_log() {
+    let _ = ensure_log_file();
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let manual = !args.iter().any(|a| a == "--script");
@@ -32,6 +79,7 @@ fn main() {
     }
     let progress = progress_file(&script);
     let _ = std::fs::remove_file(&progress);
+    log(&format!("rollback: running {}", script.display()));
     let child = match start_script(&script) {
         Some(child) => child,
         None => {
@@ -61,6 +109,31 @@ fn value(args: &[String], key: &str) -> Option<String> {
         .cloned()
 }
 
+/// A short time estimate a person can read at a glance.
+fn human_eta(seconds: u64) -> String {
+    if seconds <= 5 {
+        "a few seconds".to_string()
+    } else if seconds < 60 {
+        format!("about {seconds} seconds")
+    } else if seconds < 120 {
+        "about 1 minute".to_string()
+    } else {
+        format!("about {} minutes", (seconds + 30) / 60)
+    }
+}
+
+/// Estimated time left from the percentage and elapsed time.
+fn eta_line(percent: u32, elapsed: std::time::Duration) -> String {
+    if percent >= 100 {
+        return "Finished".to_string();
+    }
+    if percent < 3 || elapsed.as_secs() < 1 {
+        return "Estimating time left...".to_string();
+    }
+    let remaining = elapsed.as_secs_f64() * (100 - percent) as f64 / percent as f64;
+    format!("About {} left", human_eta(remaining.ceil().max(1.0) as u64))
+}
+
 fn progress_file(script: &Path) -> PathBuf {
     script
         .parent()
@@ -84,9 +157,10 @@ fn wait_hidden(mut child: Child) {
 }
 
 fn log(line: &str) {
-    let dir = brand::data_root().join("logs");
-    let _ = std::fs::create_dir_all(&dir);
-    let path = dir.join("update.log");
+    let path = log_path();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -143,6 +217,14 @@ mod window {
 
     const WIDTH: i32 = 560;
     const HEIGHT: i32 = 320;
+    const LOG_X: i32 = 404;
+    const LOG_Y: i32 = 274;
+    const LOG_W: i32 = 114;
+    const LOG_H: i32 = 26;
+
+    fn log_hit(x: i32, y: i32) -> bool {
+        x >= LOG_X && x < LOG_X + LOG_W && y >= LOG_Y && y < LOG_Y + LOG_H
+    }
     const BG: (u8, u8, u8) = (18, 20, 28);
     const CARD: (u8, u8, u8) = (28, 31, 42);
     const PANEL: (u8, u8, u8) = (22, 25, 35);
@@ -157,7 +239,7 @@ mod window {
     const WARN: (u8, u8, u8) = (251, 146, 60);
     const TRACK: (u8, u8, u8) = (44, 51, 68);
 
-    static SHOWN: Mutex<(u32, String)> = Mutex::new((0, String::new()));
+    static SHOWN: Mutex<(u32, String, String)> = Mutex::new((0, String::new(), String::new()));
     static FAILED: Mutex<bool> = Mutex::new(false);
     static SMOOTH: Mutex<f32> = Mutex::new(0.0);
 
@@ -271,12 +353,30 @@ mod window {
     unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         match msg {
             WM_ERASEBKGND => 1,
-            WM_NCHITTEST => 2,
+            WM_NCHITTEST => {
+                let x = (lp & 0xffff) as i16 as i32;
+                let y = ((lp >> 16) & 0xffff) as i16 as i32;
+                let mut rect: RECT = std::mem::zeroed();
+                GetWindowRect(hwnd, &mut rect);
+                if log_hit(x - rect.left, y - rect.top) {
+                    1
+                } else {
+                    2
+                }
+            }
+            WM_LBUTTONUP => {
+                let x = (lp & 0xffff) as i16 as i32;
+                let y = ((lp >> 16) & 0xffff) as i16 as i32;
+                if log_hit(x, y) {
+                    super::open_log();
+                }
+                0
+            }
             WM_CLOSE => 0,
             WM_PAINT => {
                 let mut paint: PAINTSTRUCT = std::mem::zeroed();
                 let hdc = BeginPaint(hwnd, &mut paint);
-                let (percent, step) = SHOWN.lock().map(|s| s.clone()).unwrap_or_default();
+                let (percent, step, eta) = SHOWN.lock().map(|s| s.clone()).unwrap_or_default();
                 let failed = *FAILED.lock().unwrap();
                 let target = percent.min(100) as f32;
                 let eased = {
@@ -383,7 +483,7 @@ mod window {
                     hdc,
                     caption,
                     350,
-                    170,
+                    166,
                     168,
                     24,
                     13,
@@ -391,6 +491,20 @@ mod window {
                     MUTED,
                     DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
                 );
+                if !failed && percent < 100 && !eta.trim().is_empty() {
+                    text(
+                        hdc,
+                        &eta,
+                        248,
+                        186,
+                        270,
+                        20,
+                        11,
+                        600,
+                        FAINT,
+                        DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                    );
+                }
                 let bar_x = 42;
                 let bar_y = 212;
                 let bar_w = WIDTH - 84;
@@ -436,24 +550,25 @@ mod window {
                     &format!("{} rollback", brand::NAME),
                     42,
                     280,
-                    240,
+                    300,
                     18,
                     11,
                     400,
                     FAINT,
                     DT_LEFT | DT_SINGLELINE,
                 );
+                round_fill(hdc, LOG_X, LOG_Y, LOG_W, LOG_H, 13, PILL, Some(LINE));
                 text(
                     hdc,
-                    "Backups are kept in the backups folder",
-                    280,
-                    280,
-                    WIDTH - 322,
-                    18,
+                    "View log",
+                    LOG_X,
+                    LOG_Y,
+                    LOG_W,
+                    LOG_H,
                     11,
-                    400,
-                    FAINT,
-                    DT_RIGHT | DT_SINGLELINE,
+                    600,
+                    ACCENT,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
                 );
                 EndPaint(hwnd, &paint);
                 0
@@ -514,7 +629,7 @@ mod window {
             ShowWindow(hwnd, SW_SHOW);
             UpdateWindow(hwnd);
             let mut msg: MSG = std::mem::zeroed();
-            let mut last: Option<(u32, String)> = None;
+            let mut last: Option<(u32, String, String)> = None;
             let mut done_at: Option<Instant> = None;
             let mut failed = false;
             let started = Instant::now();
@@ -523,7 +638,13 @@ mod window {
                     TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 }
-                let state = read_progress(progress).unwrap_or((0, String::new()));
+                let (percent, step) = read_progress(progress).unwrap_or((0, String::new()));
+                let eta = if done_at.is_some() {
+                    String::new()
+                } else {
+                    eta_line(percent, started.elapsed())
+                };
+                let state = (percent, step, eta);
                 if last.as_ref() != Some(&state) {
                     *SHOWN.lock().unwrap() = state.clone();
                     last = Some(state);
@@ -535,6 +656,13 @@ mod window {
                         failed = true;
                     }
                     *FAILED.lock().unwrap() = failed;
+                    if done_at.is_none() {
+                        if failed {
+                            log("rollback: the rollback ended without finishing");
+                        } else {
+                            log("rollback: the rollback script finished");
+                        }
+                    }
                     let wait = if failed {
                         Duration::from_secs(4)
                     } else {
@@ -550,10 +678,11 @@ mod window {
                         } else {
                             format!("Done. {} is open again.", brand::NAME)
                         };
-                        *SHOWN.lock().unwrap() = (100, last_step);
+                        *SHOWN.lock().unwrap() = (100, last_step, String::new());
                     }
                 }
                 if started.elapsed() > Duration::from_secs(600) {
+                    log("rollback: the rollback took longer than 10 minutes, so the window closed");
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(70));

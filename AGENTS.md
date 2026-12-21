@@ -267,3 +267,18 @@ revoke it on GitHub.
 - Updates come from a public repository. The build has no token to send.
 - The input lock blocks the mouse and the keyboard for 5 minutes. Test it on a
   spare machine, or trust the logs and do not press the key.
+
+## When blocked, stop and ask the owner
+
+- Storage: if a write, save, edit, download or build fails because the disk is
+  full or space is low, stop. Tell the owner the free space and ask what to do.
+  Never delete, move, clean up or compress files to make room.
+- No internet: if a command, download, git push/pull/fetch, package install or
+  web request fails from a network error, DNS failure, timeout or refused
+  connection, it is most likely the owner's firewall blocking it because the
+  destination is not whitelisted. Stop and tell the owner which site or host
+  was blocked and what failed. Ask the owner to whitelist it or pick another
+  way. Do not retry in a loop, and do not assume the remote service is down.
+- Unclear intent: if you do not understand how the owner wants something done,
+  or a request is ambiguous, ask the owner before guessing or making a big
+  change.

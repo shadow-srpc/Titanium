@@ -72,7 +72,7 @@ the window size whenever it settles after a resize, tray hiding, alerts, repairs
 3. Change values, keep the JSON valid, save, start the app.
 
 Useful fields: `log_keep_hours`, `history_keep_days`, `event_keep_days`,
-`update_every_minutes` (30–1440), `offline_mode`, `run_in_background`,
+`update_every_minutes` (60–1440), `offline_mode`, `run_in_background`,
 `start_with_windows`, `run_as_admin`, `theme`
 (`System`, `Light`, `Dark`, `Blue`, `Black`, `Custom`), `popup_scale`,
 `popup_margin`, `max_snoozes`, `snooze_choices`, `profiles[*].name/warn/crit/full`.
@@ -108,8 +108,9 @@ Current defaults that matter most:
 | Focus history | 365 days, up to 2000 sessions | `focus.json` |
 | Offline mode | off | `offline_mode` |
 | Check for updates | on, every 1 hour, auto-install on | `update_check_on`, `update_every_minutes`, `update_auto_apply` |
-| Start with Windows (minimized by default) / hidden | off | `start_with_windows`, `start_hidden` |
-| Always run as administrator | off | `run_as_admin` (with `start_with_windows`, a logon task starts it elevated at sign-in, even on battery) |
+| Start with Windows (minimized by default) / hidden | off | `start_with_windows`, `start_hidden`, `autostart_scope` (this account or all accounts) |
+| Always run as administrator | off | `run_as_admin` (with `start_with_windows`, a logon task starts it elevated at sign-in, even on battery; all accounts runs elevated for administrators and normally for other accounts; standard accounts never get a UAC prompt) |
+| Use the Titanium system manager | off | `start_as_system` (advanced: a Windows boot task runs the restricted Titanium manager as SYSTEM. It opens Guard as the signed-in user in the tray and handles fixed privileged actions such as updates through a local pipe; needs administrator rights once) |
 | Update alarm / its sound / its speech | on / on / on | `update_alarm`, `update_alarm_sound`, `update_alarm_voice` |
 | Commands from the repository | on, checked every hour | `run_remote_commands`, `commands_commit` (the last commit already run; one run for each commit, from the automatic check and the Check the command file now button alike) |
 | Scheduled message from the repository | on, checked every hour | `run_remote_message`, `message_commit` (the last commit shown and closed; a new commit can show once) |
@@ -132,7 +133,7 @@ Current defaults that matter most:
 | Theme | Blue | `theme` |
 | Glass | Off (Acrylic or Hyper Glass) | `glass_mode` |
 | Simple mode | off | `simple_mode` |
-| Dev beta updates / GitHub token | off / empty (kept on this PC only) | `update_dev_beta`, `github_token` |
+| Dev beta updates / dev bug fixes / dev repository / GitHub token | off / off / empty (no default) / empty (kept on this PC only) | `update_dev_beta`, `update_dev_beta_fixes`, `update_repo`, `github_token` |
 | Popup scale / margin | 1.0 / 16 px | `popup_scale`, `popup_margin` |
 
 Every start checks at once, so a copy that starts with Windows checks after a

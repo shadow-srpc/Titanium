@@ -18,12 +18,14 @@ object Notifications {
     const val UPDATE_CHANNEL = "updates"
     const val BEDTIME_CHANNEL = "bedtime"
     const val MESSAGE_CHANNEL = "messages"
+    const val INTEGRITY_CHANNEL = "integrity"
     const val MONITOR_ID = 1
     const val ALARM_ID = 2
     const val UPDATE_ID = 3
     const val BEDTIME_ID = 4
     const val MESSAGE_ID = 5
     const val UPDATE_DOWNLOAD_ID = 6
+    const val INTEGRITY_ID = 10
 
     fun ensure(context: Context) {
         val nm = context.getSystemService(NotificationManager::class.java) ?: return
@@ -94,6 +96,34 @@ object Notifications {
                 lockscreenVisibility = Notification.VISIBILITY_PUBLIC
             }
         )
+        nm.createNotificationChannel(
+            NotificationChannel(
+                INTEGRITY_CHANNEL,
+                "Security warnings",
+                NotificationManager.IMPORTANCE_HIGH
+            ).apply { lockscreenVisibility = Notification.VISIBILITY_PUBLIC }
+        )
+    }
+
+    /** Warning shown when the startup integrity check halts the app. */
+    fun integrityWarning(context: Context, detail: String): Notification {
+        val open = PendingIntent.getActivity(
+            context, 10,
+            Intent(context, IntegrityActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        return NotificationCompat.Builder(context, INTEGRITY_CHANNEL)
+            .setSmallIcon(R.drawable.ic_stat_battery)
+            .setContentTitle("Titanium Guard stopped for your safety")
+            .setContentText(detail)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(detail))
+            .setContentIntent(open)
+            .setOngoing(true)
+            .setAutoCancel(false)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .build()
     }
 
     fun monitor(context: Context, text: String): Notification {

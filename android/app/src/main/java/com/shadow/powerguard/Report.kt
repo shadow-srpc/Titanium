@@ -55,14 +55,7 @@ object Report {
         ""
     }
 
-    private fun redact(text: String): String {
-        var out = text
-        val token = Regex("(github_pat_|ghp_|gho_|ghs_)[A-Za-z0-9_]+")
-        out = token.replace(out, "[hidden token]")
-        val webhook = Regex("https?://[^\\s\\\"']*(webhook|hooks\\.slack\\.com/services/)[^\\s\\\"']*")
-        out = webhook.replace(out, "[webhook removed]")
-        return out
-    }
+    private fun redact(text: String): String = DebugLog.redact(text)
 
     fun reportBody(
         context: Context,
@@ -73,7 +66,7 @@ object Report {
         val t = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date())
         val builder = StringBuilder()
         builder.append("Titanium Guard ").append(kindTitle).append("\n\n")
-        builder.append("User says:\n\"").append(userText.trim()).append("\"\n\n")
+        builder.append("User says:\n\"").append(redact(userText.trim())).append("\"\n\n")
         builder.append("--- diagnostics ---\n")
         builder.append("Version: ").append(Updater.currentVersion(context)).append("\n")
         builder.append("Android: ").append(Build.VERSION.RELEASE).append(" (API ").append(Build.VERSION.SDK_INT).append(")\n")

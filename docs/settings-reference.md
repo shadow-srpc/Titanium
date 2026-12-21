@@ -44,8 +44,10 @@ A fresh install gets the defaults in `src/main.rs`. An existing file always wins
 | Commands from the repository | on, checked every hour | `run_remote_commands` |
 | Scheduled message from the repository | on, checked every hour | `run_remote_message` |
 | Start with Windows | off | `start_with_windows` (starts minimized by default) |
+| Start scope | this account | `autostart_scope` (`ThisAccount` or `AllAccounts`) |
 | Start hidden | off | `start_hidden` (starts hidden in the tray instead of minimized) |
-| Always run as administrator | off | `run_as_admin` |
+| Always run as administrator | off | `run_as_admin` (with all accounts, elevates administrators and starts other accounts normally; standard accounts never get a UAC prompt) |
+| Use the Titanium system manager | off | `start_as_system` (advanced: a boot task runs the restricted Titanium manager as SYSTEM. It opens Guard as the signed-in user in the tray and handles fixed privileged actions such as updates through a local pipe; needs administrator rights once) |
 | Keep the window in the tray when closed | on | `run_in_background` |
 | Input lock | on | `input_lock_on` |
 | Quick timer buttons | 5, 10, 25 and 45 minutes | `timer_presets` |
@@ -196,7 +198,10 @@ Useful fields:
 - `log_keep_hours`
 - `history_keep_days`
 - `event_keep_days`
-- `update_every_minutes`
+- `update_every_minutes` (60 to 1440)
+- `update_dev_beta`
+- `update_dev_beta_fixes`
+- `update_repo` (no default dev repository)
 - `offline_mode`
 - `run_in_background`
 - `start_with_windows`

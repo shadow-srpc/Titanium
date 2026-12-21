@@ -101,6 +101,16 @@ if errorlevel 1 (
   exit /b 1
 )
 
+if not exist "target\release\titanium_pack.exe" (
+  echo titanium_pack.exe was not built.
+  exit /b 1
+)
+move /y "target\release\titanium_pack.exe" "target\release\TitaniumPack.exe" >nul
+if errorlevel 1 (
+  echo Could not create "TitaniumPack.exe".
+  exit /b 1
+)
+
 rem The update helper keeps its short name: Guard looks for updater.exe
 rem beside itself. No rename is needed.
 
@@ -130,6 +140,7 @@ echo   target\release\TitaniumNotes.exe
 echo   target\release\TitaniumCalculator.exe
 echo   target\release\TitaniumPlayer.exe
 echo   target\release\TitaniumPhotos.exe
+echo   target\release\TitaniumPack.exe
 echo   target\release\Titanium Guard Installer.exe
 echo   target\release\Titanium Guard Uninstaller.exe
 echo   target\release\updater.exe

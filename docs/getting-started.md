@@ -70,7 +70,8 @@ Open **Settings > System** and decide:
 
 - **Start with Windows** starts PowerGuard minimized when you sign in. Its taskbar button is there, but the window does not open on screen.
 - **Start hidden in the tray** keeps it out of the taskbar too and puts it in the tray.
-- **Always run as administrator** is useful if you want alarms over administrator windows or updates without a prompt.
+- **Always run as administrator** is useful if you want alarms over administrator windows or updates without a prompt. Standard accounts start normally and never get a UAC prompt. Administrator accounts get the prompt when they open the app by hand.
+- **Use the Titanium system manager** is an advanced option for a trusted PC. A Windows boot task runs the small restricted Titanium manager as SYSTEM. It opens Guard for each signed-in account with that account's own token, so the app starts in the tray and keeps the user's settings and AppData. Privileged actions such as updates go through the manager's fixed local pipe; standard accounts get no UAC prompt. It needs administrator rights once to set up.
 - **Keep logs for** sets how long the debug logs stay.
 
 The defaults are safe for most PCs. You can change them later.

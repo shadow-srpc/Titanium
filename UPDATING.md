@@ -188,6 +188,30 @@ too. Raise the middle number for the next feature release (`0.40.0`).
 A rebuild with the same tag reaches nobody. If you need another beta build,
 raise the beta number (`0.40.0-beta.3`).
 
+## Critical or emergency release
+
+Mark a release as critical or emergency so it installs even when **Install updates automatically** is off and bug fixes are switched off. Put one of these markers in the release notes:
+
+- `[critical]` or `[emergency]`
+- `critical: true` or `emergency: true`
+- `critical update`, `emergency update`, `critical fix` or `emergency fix`
+
+Or set it in `update.json`:
+
+```json
+{ "critical": true }
+```
+
+`"emergency": true`, `"severity": "critical"` and `"severity": "emergency"` also work. When the build requires signed manifests, the `update.json` marker is only trusted after its signature checks out.
+
+A critical update still uses the normal download, hash and rollback checks. The Updates card shows a **Critical** label.
+
+## Chained updates
+
+When a copy is behind several releases, one update installs each newer release in order inside one `updater.exe` run. From 1.0.0 with 1.5.0 and 2.0.0 published, `updater.exe` downloads and installs 1.5.0 without starting it, then downloads and installs 2.0.0, then starts 2.0.0. The intermediate version is never opened on its own.
+
+Every step keeps its own backup and rollback record, so the Rollback list can go back through the chain. Each release needs its own exe asset and, when used, its own `update.json` with folder renames or file changes.
+
 ## Silent fix release
 
 Use this for a small repair that users must not have to read about. The
@@ -244,6 +268,7 @@ anything on disk changes — a mismatch aborts the whole update.
 {
   "exe": "powerguard.exe",
   "exe_sha256": "<64 hex characters of the attached exe>",
+  "updater_sha256": "<64 hex characters of the attached updater.exe>",
   "files": [
     { "path": "assets/Logos/shield.png", "from": "shield.png", "sha256": "<64 hex>" },
     { "path": "assets/Animations/animation.gif", "from": "animation.gif", "sha256": "<64 hex>" },
@@ -262,6 +287,7 @@ anything on disk changes — a mismatch aborts the whole update.
 | --- | --- |
 | `exe` | Optional. Installed exe name to use after the update, so a rebrand renames the existing program. Must end in `.exe` and contain no path. |
 | `exe_sha256` | Optional, required when signing is on. SHA-256 of the release exe; a mismatch leaves the installation untouched. |
+| `updater_sha256` | SHA-256 of the attached `updater.exe`. The helper is checked against it before it runs; a missing or mismatched digest stops the update. A signed manifest also signs this value. |
 | `files[].path` | Where the file, folder or target goes, inside the install folder (`assets/...`, `fonts/...`, anything else). Parent folders are created. |
 | `files[].from` | Name of another asset attached to the same release. Downloaded, hashed, then copied to `path`. |
 | `files[].url` | Direct `https://` link instead of a release asset. |
@@ -311,7 +337,7 @@ Windows-Update-style behaviour:
 
 Set `signing_key` in `brand.toml` to a base64 Ed25519 public key and every
 release must attach `update.json` plus `update.json.sig`, with `exe_sha256`
-pinned. The signature is checked before the manifest is parsed, so a stolen
+and `updater_sha256` pinned. The signature is checked before the manifest is parsed, so a stolen
 GitHub account cannot change the program, the files or the `run` commands on a
 user's machine. Without a signing key, a `run` entry is only as trustworthy as
 the release it came from.
@@ -329,7 +355,7 @@ openssl pkeyutl -sign -rawin -inkey update-signing-key.pem -in update.json -out 
 
 Attach `update.json`, `update.json.sig` and the files it names. Keep the private
 key (`update-signing-key.pem`) out of the repository. Without a `signing_key`
-the updater still checks hashes over HTTPS from `api.github.com`, but a
+the updater still downloads files over HTTPS from the public github.com release page and checks their hashes, but a
 compromised GitHub account could publish a release; signing is what removes that
 trust.
 

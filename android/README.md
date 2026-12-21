@@ -6,7 +6,7 @@ This Android app was made by AI.
 
 This folder holds the Android app. It is a separate program from the Windows
 app in the parent folder, with its own Gradle build and its own folder layout.
-The app uses the same version number as Titanium Guard, now 0.43.1. The update
+The app uses the same version number as Titanium Guard, now 0.43.3. The update
 check compares it with the tag of the newest release the setting allows.
 
 ## What it does
@@ -93,10 +93,13 @@ screen is closed.
 ## Update check
 
 The app asks GitHub for the newest release in two places: when the battery
-watch starts, and then once a day while it runs. It reads the 100 newest
-releases from
-`https://api.github.com/repos/shadow-srpc/Titanium/releases?per_page=100` and
-compares the tags with the version on the phone.
+watch starts, and while it runs on the saved interval (60 minutes at the
+shortest). Normal checks read the public
+`https://github.com/shadow-srpc/Titanium/releases/latest` redirect; beta and dev
+checks read `releases.atom`, and file links come from
+`releases/expanded_assets/{tag}`. These public pages spend no GitHub API quota.
+The app compares the tags with the version on the phone, and saves the time of
+every check so a restart or a dashboard open keeps the same wait.
 
 By default the check ignores beta and pre-release tags and picks the highest
 normal version. Turn on **Include beta and pre-release updates** in
@@ -108,6 +111,13 @@ button, and the dashboard card shows the release name, its published date, the
 APK size and the first lines of its notes. The button opens the release page
 (or the `.apk` file when the release carries one). Android has no silent
 install for a normal app, so you download the APK and install it yourself.
+
+The APK is saved in the app's private `downloads` folder. Before the app hands
+it to Android's installer, it checks the SHA-256 digest from the GitHub asset
+(when GitHub gives one) and checks that the APK has the same package name and
+signing certificate as the app. A file that fails is deleted. The verified
+version is recorded in the app's update registry, so the next start accepts
+the new build and refreshes the integrity baseline.
 
 **Settings, Updates, Check now** runs the same check at once. It uses the beta
 switch. It shows the release details and notes, or the reason for no update:
@@ -137,10 +147,13 @@ watch again through the boot receiver.
 
 ## App lock
 
-**Settings, App lock** takes a PIN of four digits or more. The PIN encrypts the
-battery history, the activity list and the events with AES-GCM. The PIN itself
-is never saved: the app keeps a salt and a slow hash, and it keeps the key in
-memory only after a correct PIN. 
+**Settings, App lock** takes a PIN of four digits or more. The app uses
+PBKDF2-HMAC-SHA256 with a random per-install salt, 210,000 rounds and a stored
+cost. It splits the output into a verifier key and a file key, so the file key
+is never saved. Files use AES-256-GCM with a random salt and IV for each file.
+The PIN itself is never saved. The verifier also uses a random device secret
+wrapped by Android Keystore. The file key stays in memory only after a correct
+PIN.
 
 - The lock screen comes first when the app opens, before any battery data.
 - **Lock now** in the settings forgets the key at once.
@@ -149,6 +162,24 @@ memory only after a correct PIN.
   lock off and deletes the history, the activity list and the events. The app
   settings stay.
 - With the lock off, the files are plain text in the app's own folder.
+- Old `PG1` files are re-encrypted to `PG2` on the first unlock.
+
+The GitHub token and webhook addresses in Settings are encrypted with an
+Android Keystore key. They are not written to the debug log, and the log and
+bug report code hides tokens, webhook links and common secret fields.
+
+## Startup integrity check
+
+On every start the app hashes its bundled assets and compares them with a
+baseline generated at build time. It also checks the package name, version
+code, version name and APK signing certificate. A missing, changed or extra
+file halts services and screens and shows a warning that names each item.
+
+Set `POWERGUARD_SIGNING_CERT_SHA256` when you build to pin the release signing
+certificate. If it is not set, the first run records the certificate and later
+runs compare against it. A verified update refreshes the stored baseline
+through the update registry. See [SECURITY.md](SECURITY.md) for the full audit
+and the remaining limits.
 
 ## App usage
 
@@ -250,7 +281,8 @@ android/
   build.gradle.kts           plugin versions
   gradle.properties
   app/
-    build.gradle.kts         app id, versions, dependencies
+    build.gradle.kts         app id, versions, dependencies, baseline task
+    proguard-rules.pro       R8 keep rules and log stripping
     src/main/
       AndroidManifest.xml    windows, services, receiver, permissions
       java/com/shadow/powerguard/
@@ -265,9 +297,12 @@ android/
         Usage.kt             reads Android's app usage record
         ChartView.kt         the 24 hour line, drawn by hand
         LockActivity.kt      the PIN screen
-        Vault.kt             the app lock and the AES-GCM file storage
+        Vault.kt             the app lock and the PBKDF2/AES-GCM file storage
+        DeviceKeystore.kt    Keystore-wrapped device secret and settings secrets
+        Integrity.kt         startup hashes, signing metadata and update registry
+        IntegrityActivity.kt warning screen shown when the check fails
         Leaks.kt             the private Pwned Passwords check
-        PowerGuardApp.kt     locks the app files when it closes
+        PowerGuardApp.kt     startup check and crash handler
         Nav.kt               the bottom navigation bar
         RemindersActivity.kt the calendar list
         Reminders.kt         the events and their next time
@@ -282,6 +317,7 @@ android/
         values/              text, colours, theme
         drawable/            cards, buttons, pills, icon layers, notification icon
         mipmap-anydpi-v26/   the launcher icon, the normal adaptive shape
+        xml/                 file provider paths, network security, backup rules
 ```
 
 ## What to download
@@ -306,7 +342,7 @@ android/PowerGuard.apk
 ```
 
 A check with `aapt2 dump badging` reads the file back as package
-`com.shadow.powerguard`, version name 0.43.1, version code 54, minimum Android
+`com.shadow.powerguard`, version name 0.43.3, version code 56, minimum Android
 8.0, target Android 14, with the floating alert permission
 (`SYSTEM_ALERT_WINDOW`) and the usage access permission
 (`PACKAGE_USAGE_STATS`). It is signed with the debug key and it is not in git:
@@ -319,6 +355,20 @@ more. Test them with a throwaway schedule first, before you depend on them.
 
 To start over without Android Studio, download JDK 17, the Android command
 line tools and Gradle 8.7, then run `gradle assembleDebug` in this folder.
+
+For a release build, set these environment variables before `gradle
+assembleRelease`:
+
+- `POWERGUARD_KEYSTORE`: path to your release keystore.
+- `POWERGUARD_STORE_PASSWORD`: keystore password.
+- `POWERGUARD_KEY_ALIAS`: key alias.
+- `POWERGUARD_KEY_PASSWORD`: key password.
+- `POWERGUARD_SIGNING_CERT_SHA256`: SHA-256 of the signing certificate.
+
+Without `POWERGUARD_KEYSTORE`, the release build falls back to the debug key
+for local testing. Do not share that APK. The release build uses R8 shrinking,
+resource shrinking and optimisation, and strips Android log calls. A build
+with a real keystore should also pin the certificate hash in the baseline.
 
 ## Make the APK with one command
 

@@ -17,7 +17,7 @@ object Webhook {
         val urls = s.webhookUrls
             .split('\n', ',', ' ')
             .map { it.trim() }
-            .filter { it.startsWith("http://") || it.startsWith("https://") }
+            .filter { it.startsWith("https://", ignoreCase = true) }
         if (urls.isEmpty()) return
         val body = JSONObject()
             .put("content", text)
@@ -32,7 +32,9 @@ object Webhook {
                         connectTimeout = 8000
                         readTimeout = 8000
                         doOutput = true
+                        instanceFollowRedirects = false
                         setRequestProperty("Content-Type", "application/json")
+                        setRequestProperty("User-Agent", "PowerGuard-Android")
                     }
                     conn.outputStream.use { it.write(body.toByteArray()) }
                     conn.responseCode

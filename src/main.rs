@@ -28,6 +28,8 @@ use std::{
 
 mod speech;
 mod brand;
+mod github;
+mod github_public;
 mod host;
 mod loading;
 mod payload;
@@ -1339,8 +1341,11 @@ struct Settings {
     update_check_on: bool,
     /// Beta channel: also accept pre-releases and their fixes.
     update_prerelease: bool,
-    /// Download dev beta updates. Needs a GitHub token kept on this PC.
+    /// Install beta dev updates from the dev repository typed in Settings.
+    /// There is no default dev repository.
     update_dev_beta: bool,
+    /// Install beta dev bug fixes automatically when dev beta updates are on.
+    update_dev_beta_fixes: bool,
     /// GitHub repository for updates, as owner/repo or a full GitHub link.
     /// Empty uses the repository built into the app.
     update_repo: String,
@@ -1399,9 +1404,17 @@ struct Settings {
     /// Run with administrator rights every time, so an alarm stays above a
     /// window that runs as administrator too.
     run_as_admin: bool,
+    /// Advanced: a Windows boot task starts the restricted Titanium system
+    /// manager. It opens Guard as the signed-in user and handles fixed
+    /// privileged actions such as updates without a UAC prompt.
+    start_as_system: bool,
     start_hidden: bool,
     /// On a crash, save an encrypted bug report and send it or open it on GitHub.
     auto_report_bugs: bool,
+    /// Set when settings.json existed but could not be read or parsed. Saves are
+    /// blocked so defaults never overwrite the user's real settings.
+    #[serde(skip)]
+    load_failed: bool,
 }
 
 impl Default for Settings {
@@ -1472,6 +1485,7 @@ impl Default for Settings {
             update_check_on: true,
             update_prerelease: false,
             update_dev_beta: false,
+            update_dev_beta_fixes: false,
             update_repo: String::new(),
             github_token: String::new(),
             simple_mode: false,
@@ -1513,8 +1527,10 @@ impl Default for Settings {
             start_with_windows: false,
             autostart_scope: AutostartScope::ThisAccount,
             run_as_admin: false,
+            start_as_system: false,
             start_hidden: false,
             auto_report_bugs: true,
+            load_failed: false,
         }
     }
 }
@@ -1605,7 +1621,7 @@ impl Settings {
             self.snooze_choices = vec![5];
         }
         self.snooze_choices.truncate(3);
-        self.update_every_minutes = self.update_every_minutes.clamp(30, 1440);
+        self.update_every_minutes = self.update_every_minutes.clamp(60, 1440);
         // A bind needs at least one modifier and one key. A hand-edited settings
         // file that lost either one falls back to the default.
         if self.input_lock_bind >> 16 == 0 || self.input_lock_bind & 0xFFFF == 0 {
@@ -1701,19 +1717,22 @@ impl Settings {
         let raw = read_data_path(&path);
         // A file that is encrypted but cannot be read (another Windows account,
         // for example) must never be replaced with defaults.
-        if raw.is_none()
+        let locked_unreadable = raw.is_none()
             && fs::read_to_string(&path)
                 .map(|text| text.starts_with(ENC_PREFIX))
-                .unwrap_or(false)
-        {
+                .unwrap_or(false);
+        if locked_unreadable {
             debug_log(
                 "lock: settings.json could not be decrypted; showing defaults without saving",
             );
-            return Settings::default();
+            let mut s = Settings::default();
+            s.load_failed = true;
+            return s;
         }
         let parsed = raw
             .as_deref()
             .and_then(|t| serde_json::from_str::<Settings>(t).ok());
+        let load_failed = (raw.is_some() && parsed.is_none()) || (raw.is_none() && path.exists());
         if parsed.is_none() {
             // Never overwrite settings we could not read: keep a copy first, so an
             // older or damaged file can still be inspected or imported.
@@ -1724,6 +1743,7 @@ impl Settings {
             }
         }
         let mut s = parsed.unwrap_or_default();
+        s.load_failed = load_failed;
 
         // Older builds stored a single webhook URL; carry it into the list.
         if s.webhook_urls.is_empty() {
@@ -1749,7 +1769,7 @@ impl Settings {
             .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
             .and_then(|v| v.get("settings_version").and_then(|x| x.as_u64()))
             .is_some();
-        if !has_version {
+        if !has_version && !load_failed {
             s.run_in_background = false;
             s.start_with_windows = false;
             s.start_hidden = false;
@@ -1766,7 +1786,7 @@ impl Settings {
         }
         // Version 3: Blue is the default look, and the message and command
         // checks are always on.
-        if s.settings_version < 3 {
+        if s.settings_version < 3 && !load_failed {
             s.theme = Theme::Blue;
             s.run_remote_message = true;
             s.run_remote_commands = true;
@@ -1779,6 +1799,10 @@ impl Settings {
         s
     }
     fn save(&mut self) {
+        if self.load_failed {
+            debug_log("settings: not saving because the existing file could not be read");
+            return;
+        }
         set_github_token(&self.github_token);
         if self.per_profile {
             let current = ProfilePrefs::capture(self);
@@ -2039,13 +2063,13 @@ fn migrate_legacy_install() -> bool {
         return false;
     }
 
-    // Program Files needs administrator rights. Ask once, and if the prompt is
-    // closed fall back to the per-user suite folder.
+    // Program Files needs administrator rights. Ask only when this account can
+    // really elevate, and otherwise fall back to the per-user suite folder.
     let writable = fs::create_dir_all(&target).is_ok()
         && fs::write(target.join(".titanium-write-test"), b"x").is_ok();
     if !writable {
         let _ = fs::remove_file(target.join(".titanium-write-test"));
-        if brand::same_dir(&target, &machine_suite) && !is_elevated() {
+        if brand::same_dir(&target, &machine_suite) && !is_elevated() && can_elevate() {
             debug_log("migrate: asking for administrator rights to move into Program Files");
             if shell_runas(&current, Some("--migrate-legacy")) {
                 exit_now(0);
@@ -2085,72 +2109,41 @@ fn migrate_legacy_install() -> bool {
 
 /// Download one file from the latest release by asset name. Used on first start
 /// after the rename to fetch Titanium.exe and the new uninstaller. Never touches
-/// Titanium Notes.
+/// Titanium Notes. This reads github.com pages only, so it spends no API quota.
 fn download_suite_asset(names: &[&str], dest: &Path) -> bool {
-    use std::io::Read;
-    // `/releases/latest` hides pre-releases. A beta build reads the release list
-    // so its own migration can fetch Titanium.exe and the new uninstaller.
     let allow_beta = env!("CARGO_PKG_VERSION").contains('-');
-    let api = if allow_beta {
-        format!(
-            "https://api.github.com/repos/{}/releases?per_page=30",
-            brand::REPO
-        )
+    let ua = format!("{}-suite", brand::NAME);
+    let token = github_token();
+    let tag = if allow_beta {
+        let Ok(list) = github_public::feed_releases(brand::REPO, &ua, token.as_deref()) else {
+            return false;
+        };
+        let Some(tag) = list
+            .into_iter()
+            .filter(|r| !r.draft)
+            .map(|r| r.tag)
+            .max_by(|a, b| Version::parse(a).cmp(&Version::parse(b)))
+        else {
+            return false;
+        };
+        tag
     } else {
-        format!("https://api.github.com/repos/{}/releases/latest", brand::REPO)
+        let Ok(tag) = github_public::latest_tag(brand::REPO, &ua, token.as_deref()) else {
+            return false;
+        };
+        tag
     };
-    let Ok(resp) = ureq::get(&api)
-        .set("User-Agent", &format!("{}-suite", brand::NAME))
-        .set("Accept", "application/vnd.github+json")
-        .call()
-    else {
+    let Ok(release) = github_public::release_for_tag(brand::REPO, &tag, &ua, token.as_deref()) else {
         return false;
     };
-    let Ok(json) = resp.into_json::<serde_json::Value>() else {
-        return false;
-    };
-    let matches = |assets: &Vec<serde_json::Value>| {
-        assets.iter().any(|a| {
-            a["name"]
-                .as_str()
-                .map(|n| names.iter().any(|w| n.eq_ignore_ascii_case(w)))
-                .unwrap_or(false)
-        })
-    };
-    let assets = if allow_beta {
-        let Some(list) = json.as_array() else {
-            return false;
-        };
-        let Some(assets) = list.iter().find_map(|release| {
-            if release["draft"].as_bool().unwrap_or(false) {
-                return None;
-            }
-            let assets = release["assets"].as_array()?;
-            matches(assets).then_some(assets)
-        }) else {
-            return false;
-        };
-        assets
-    } else {
-        let Some(assets) = json["assets"].as_array() else {
-            return false;
-        };
-        assets
-    };
-    let Some(asset) = assets.iter().find(|a| {
-        a["name"]
-            .as_str()
-            .map(|n| names.iter().any(|w| n.eq_ignore_ascii_case(w)))
-            .unwrap_or(false)
+    let Some(asset) = release.assets.iter().find(|a| {
+        names
+            .iter()
+            .any(|w| github_public::same_asset(&a.name, w))
     }) else {
         return false;
     };
-    let Some(url) = asset["browser_download_url"]
-        .as_str()
-        .or_else(|| asset["url"].as_str())
-    else {
-        return false;
-    };
+    let url = asset.url.as_str();
     let Ok(dl) = ureq::get(url)
         .set("User-Agent", &format!("{}-suite", brand::NAME))
         .set("Accept", "application/octet-stream")
@@ -2179,9 +2172,10 @@ fn download_suite_asset(names: &[&str], dest: &Path) -> bool {
     }
 }
 
-/// Give this account write access inside the machine-wide suite folder. The
-/// installer does this on setup; a v0.42.0 migration also needs it so the app
-/// manager can install apps without another administrator prompt.
+/// Lock the machine-wide suite folder and ProgramData manager folder to
+/// SYSTEM and Administrators. Older builds granted user Modify access here so
+/// the app could update itself. That let a standard user replace an executable
+/// that the SYSTEM manager could start, so it must be removed.
 fn ensure_suite_write_access() {
     let suite = brand::install_dir();
     if !brand::same_dir(&suite, &brand::exe_dir()) {
@@ -2190,14 +2184,17 @@ fn ensure_suite_write_access() {
     if brand::same_dir(&suite, &brand::user_install_dir()) || !is_elevated() {
         return;
     }
-    let marker = brand::data_dir().join("suite-write-access.txt");
+    let marker = brand::machine_data_root().join(format!(
+        "install-locked-{}.txt",
+        brand::version_folder(env!("CARGO_PKG_VERSION"))
+    ));
     if marker.is_file() {
         return;
     }
-    crate::setup_shared::grant_user_write_access(&suite);
-    let _ = fs::create_dir_all(brand::data_dir());
+    crate::setup_shared::lock_down_machine_root();
+    crate::setup_shared::lock_down_folder(&suite);
     let _ = fs::write(&marker, "done");
-    debug_log("suite: granted this account write access for app updates");
+    debug_log("suite: locked the install folder to administrators");
 }
 
 /// On the first start of a new version in the suite folder, make sure the app
@@ -2332,9 +2329,74 @@ fn is_elevated() -> bool {
     false
 }
 
-/// Start a program through the UAC prompt.
+/// True when Windows can raise this copy to administrator rights. An elevated
+/// copy already has them. A non-elevated administrator has a linked token, so
+/// UAC can show the consent prompt. A standard account has neither, and UAC
+/// would ask for another account's password instead.
+#[cfg(windows)]
+fn can_elevate() -> bool {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, TokenElevationType, TokenElevationTypeLimited, TOKEN_ELEVATION_TYPE,
+        TOKEN_QUERY,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    if is_elevated() {
+        return true;
+    }
+    unsafe {
+        let mut token = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return false;
+        }
+        let mut kind: TOKEN_ELEVATION_TYPE = 0;
+        let mut size = std::mem::size_of::<TOKEN_ELEVATION_TYPE>() as u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevationType,
+            &mut kind as *mut _ as *mut _,
+            size,
+            &mut size,
+        );
+        CloseHandle(token);
+        ok != 0 && kind == TokenElevationTypeLimited
+    }
+}
+
+#[cfg(not(windows))]
+fn can_elevate() -> bool {
+    false
+}
+
+/// True when a start should ask Windows for administrator rights. A standard
+/// account cannot answer the UAC prompt, so it keeps running without rights.
+fn should_elevate_on_start(marker: bool, elevated: bool, may_elevate: bool) -> bool {
+    marker && !elevated && may_elevate
+}
+
+/// True when the system launcher opened this copy in a signed-in desktop.
+fn system_session() -> bool {
+    std::env::args().any(|a| a == "--system-session")
+}
+
+/// The SID of the signed-in user when a SYSTEM copy runs on their desktop.
+fn system_user_sid() -> Option<String> {
+    std::env::args().find_map(|arg| {
+        arg.strip_prefix("--user-sid=")
+            .map(str::trim)
+            .filter(|sid| !sid.is_empty())
+            .map(str::to_string)
+    })
+}
+
+/// Start a program through the UAC prompt. A standard account cannot elevate,
+/// so it never gets a prompt that asks for another account's password.
 #[cfg(windows)]
 fn shell_runas(exe: &Path, args: Option<&str>) -> bool {
+    if !can_elevate() {
+        debug_log("admin: this Windows account cannot get administrator rights, so no prompt was opened");
+        return false;
+    }
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
     let verb = to_wide("runas");
@@ -2516,6 +2578,708 @@ fn guard_loop() {
         }
         thread::sleep(Duration::from_secs(4));
     }
+}
+
+/// Append one line to the machine-wide manager log. This runs as SYSTEM
+/// before any user is signed in, so there is no user data folder yet.
+fn system_launcher_log(line: &str) {
+    use std::io::Write;
+    let dir = brand::machine_data_root().join("logs");
+    if fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    if let Ok(mut file) = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("system-manager.log"))
+    {
+        let _ = writeln!(file, "{line}");
+    }
+}
+
+/// Name of a Windows tool under System32, so a user PATH can never choose it.
+fn system32_tool(name: &str) -> PathBuf {
+    let root = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    root.join("System32").join(name)
+}
+
+/// True only for the machine-wide installed app or the protected update agent
+/// copy. The SYSTEM manager and update agent refuse to run from a per-user or
+/// portable folder that a user controls.
+fn trusted_system_exe() -> Option<PathBuf> {
+    let expected = brand::machine_install_dir().join(brand::EXE);
+    let agent = brand::machine_data_root().join("Manager").join("agent.exe");
+    let current = std::env::current_exe().ok()?;
+    let current = fs::canonicalize(&current).ok()?;
+    let expected_ok = fs::canonicalize(&expected)
+        .map(|p| p == current && p.is_file())
+        .unwrap_or(false);
+    let agent_ok = fs::canonicalize(&agent)
+        .map(|p| p == current && p.is_file())
+        .unwrap_or(false);
+    (expected_ok || agent_ok).then_some(expected)
+}
+
+fn current_process_is_system() -> bool {
+    current_user_sid()
+        .map(|sid| sid.eq_ignore_ascii_case("S-1-5-18"))
+        .unwrap_or(false)
+}
+
+/// Turn a Windows SID into the `S-1-...` form.
+#[cfg(windows)]
+fn sid_to_string(sid: *const std::ffi::c_void) -> Option<String> {
+    if sid.is_null() {
+        return None;
+    }
+    unsafe {
+        let bytes = sid as *const u8;
+        let revision = *bytes;
+        let count = *bytes.add(1) as usize;
+        if count > 15 {
+            return None;
+        }
+        let mut authority: u64 = 0;
+        for i in 0..6 {
+            authority = (authority << 8) | *bytes.add(2 + i) as u64;
+        }
+        let mut out = format!("S-{revision}-{authority}");
+        for i in 0..count {
+            let at = 8 + i * 4;
+            let sub = u32::from_le_bytes([
+                *bytes.add(at),
+                *bytes.add(at + 1),
+                *bytes.add(at + 2),
+                *bytes.add(at + 3),
+            ]);
+            out.push_str(&format!("-{sub}"));
+        }
+        Some(out)
+    }
+}
+
+/// The SID and logon session of the user who owns a session token.
+#[cfg(windows)]
+fn session_token_identity(token: windows_sys::Win32::Foundation::HANDLE) -> (Option<String>, Option<u64>) {
+    use std::mem::size_of;
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, TokenStatistics, TokenUser, TOKEN_STATISTICS, TOKEN_USER,
+    };
+    unsafe {
+        let mut need = 0u32;
+        GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut need);
+        let mut sid = None;
+        if need > 0 {
+            let mut buf = vec![0u64; ((need as usize) + 7) / 8];
+            if GetTokenInformation(
+                token,
+                TokenUser,
+                buf.as_mut_ptr() as *mut _,
+                need,
+                &mut need,
+            ) != 0
+            {
+                let user = &*(buf.as_ptr() as *const TOKEN_USER);
+                sid = sid_to_string(user.User.Sid);
+            }
+        }
+        let mut stats: TOKEN_STATISTICS = std::mem::zeroed();
+        let mut size = size_of::<TOKEN_STATISTICS>() as u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenStatistics,
+            &mut stats as *mut _ as *mut _,
+            size,
+            &mut size,
+        );
+        let auth = (ok != 0).then(|| {
+            ((stats.AuthenticationId.HighPart as u32 as u64) << 32)
+                | stats.AuthenticationId.LowPart as u64
+        });
+        (sid, auth)
+    }
+}
+
+/// The SID and logon session for an active interactive session.
+#[cfg(windows)]
+fn session_identity(session: u32) -> Option<(String, u64)> {
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::RemoteDesktop::WTSQueryUserToken;
+    unsafe {
+        let mut token = null_mut();
+        if WTSQueryUserToken(session, &mut token) == 0 {
+            return None;
+        }
+        let (sid, auth) = session_token_identity(token);
+        CloseHandle(token);
+        Some((sid?, auth?))
+    }
+}
+
+/// Close a copy that a user opened normally in the target session, so the
+/// SYSTEM copy can take its place without a second tray icon.
+#[cfg(windows)]
+fn close_user_copies(session: u32) {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, TerminateProcess, PROCESS_TERMINATE,
+    };
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snapshot as isize == -1 {
+            return;
+        }
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut ok = Process32FirstW(snapshot, &mut entry) != 0;
+        while ok {
+            let name: String = entry
+                .szExeFile
+                .iter()
+                .take_while(|c| **c != 0)
+                .map(|c| *c as u8 as char)
+                .collect();
+            if name.eq_ignore_ascii_case(brand::EXE) {
+                let mut pid_session = 0u32;
+                if ProcessIdToSessionId(entry.th32ProcessID, &mut pid_session) != 0
+                    && pid_session == session
+                {
+                    let handle = OpenProcess(PROCESS_TERMINATE, 0, entry.th32ProcessID);
+                    if !handle.is_null() {
+                        TerminateProcess(handle, 0);
+                        CloseHandle(handle);
+                    }
+                }
+            }
+            ok = Process32NextW(snapshot, &mut entry) != 0;
+        }
+        CloseHandle(snapshot);
+    }
+}
+
+/// Start the app in a signed-in desktop with the signed-in user's own token.
+/// The app is never started with the SYSTEM token. The SYSTEM manager runs
+/// separately and only does the fixed privileged actions it is asked to do.
+#[cfg(windows)]
+fn launch_in_session(session: u32, exe: &Path) -> Result<u32, String> {
+    use std::ffi::c_void;
+    use std::mem::{size_of, zeroed};
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError};
+    use windows_sys::Win32::Security::{
+        DuplicateTokenEx, SecurityImpersonation, TokenPrimary, TOKEN_ALL_ACCESS,
+    };
+    use windows_sys::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
+    use windows_sys::Win32::System::RemoteDesktop::WTSQueryUserToken;
+    use windows_sys::Win32::System::Threading::{
+        CreateProcessAsUserW, CREATE_UNICODE_ENVIRONMENT, PROCESS_INFORMATION, STARTUPINFOW,
+    };
+    unsafe {
+        let mut user_token = null_mut();
+        if WTSQueryUserToken(session, &mut user_token) == 0 {
+            return Err(format!("no signed-in user token (error {})", GetLastError()));
+        }
+        let mut env: *mut c_void = null_mut();
+        if CreateEnvironmentBlock(&mut env, user_token, 0) == 0 {
+            let err = GetLastError();
+            CloseHandle(user_token);
+            return Err(format!("could not read the user environment (error {err})"));
+        }
+        let result = (|| -> Result<u32, String> {
+            let mut primary = null_mut();
+            if DuplicateTokenEx(
+                user_token,
+                TOKEN_ALL_ACCESS,
+                null(),
+                SecurityImpersonation,
+                TokenPrimary,
+                &mut primary,
+            ) == 0
+            {
+                let err = GetLastError();
+                return Err(format!("could not copy the user token (error {err})"));
+            }
+            let app = to_wide(&exe.to_string_lossy());
+            let command = format!("\"{}\" --background --managed", exe.display());
+            let mut cmd = to_wide(&command);
+            let desktop = to_wide("winsta0\\default");
+            let current = exe.parent().map(|dir| to_wide(&dir.to_string_lossy()));
+            let mut startup: STARTUPINFOW = zeroed();
+            startup.cb = size_of::<STARTUPINFOW>() as u32;
+            startup.lpDesktop = desktop.as_ptr() as *mut u16;
+            let mut info: PROCESS_INFORMATION = zeroed();
+            let created = CreateProcessAsUserW(
+                primary,
+                app.as_ptr(),
+                cmd.as_mut_ptr(),
+                null(),
+                null(),
+                0,
+                CREATE_UNICODE_ENVIRONMENT,
+                env as *const c_void,
+                current
+                    .as_ref()
+                    .map(|p| p.as_ptr())
+                    .unwrap_or(null()),
+                &startup,
+                &mut info,
+            );
+            if created == 0 {
+                let err = GetLastError();
+                CloseHandle(primary);
+                return Err(format!("could not start the app in session {session} (error {err})"));
+            }
+            let pid = info.dwProcessId;
+            CloseHandle(info.hThread);
+            CloseHandle(info.hProcess);
+            CloseHandle(primary);
+            Ok(pid)
+        })();
+        DestroyEnvironmentBlock(env as *const c_void);
+        CloseHandle(user_token);
+        result
+    }
+}
+
+/// Send one fixed request to the SYSTEM manager pipe. This is the only thing
+/// the normal user app can ask the manager to do.
+fn manager_request(request: &str) -> Option<String> {
+    use std::io::{Read, Write};
+        let mut pipe = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(brand::system_manager_pipe())
+            .ok()?;
+    pipe.write_all(request.as_bytes()).ok()?;
+    pipe.write_all(b"\n").ok()?;
+    pipe.flush().ok()?;
+    let mut reply = String::new();
+    let mut buf = [0u8; 256];
+    if let Ok(n) = pipe.read(&mut buf) {
+        if n > 0 {
+            reply.push_str(&String::from_utf8_lossy(&buf[..n]));
+        }
+    }
+    Some(reply.trim().to_string())
+}
+
+fn manager_available() -> bool {
+    manager_request(brand::MANAGER_PING_REQUEST)
+        .map(|r| r.starts_with(brand::MANAGER_PONG))
+        .unwrap_or(false)
+}
+
+fn managed_session() -> bool {
+    std::env::args().any(|a| a == "--managed")
+}
+
+fn request_manager_update() -> bool {
+    manager_request(brand::MANAGER_UPDATE_REQUEST)
+        .map(|r| r == "OK UPDATE" || r == "OK BUSY")
+        .unwrap_or(false)
+}
+
+/// Run one command on the manager pipe. Only these fixed requests are accepted.
+#[cfg(windows)]
+fn manager_serve_pipe() {
+    use std::ffi::c_void;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    };
+    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FlushFileBuffers, ReadFile, WriteFile, PIPE_ACCESS_DUPLEX,
+    };
+    use windows_sys::Win32::System::Pipes::{
+        ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
+        PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+    };
+    use std::sync::atomic::AtomicBool;
+    static AGENT_RUNNING: AtomicBool = AtomicBool::new(false);
+    let pipe_name = to_wide(&brand::system_manager_pipe());
+    // Only SYSTEM, Administrators and locally signed-in users may connect.
+    let sddl = to_wide("D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;IU)");
+    let mut sd: *mut c_void = std::ptr::null_mut();
+    if unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            SDDL_REVISION_1 as u32,
+            &mut sd,
+            std::ptr::null_mut(),
+        )
+    } == 0
+    {
+        system_launcher_log("manager: could not build the pipe security settings");
+        return;
+    }
+    let mut sa = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd,
+        bInheritHandle: 0,
+    };
+    loop {
+        let pipe = unsafe {
+            CreateNamedPipeW(
+                pipe_name.as_ptr(),
+                PIPE_ACCESS_DUPLEX,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                PIPE_UNLIMITED_INSTANCES,
+                4096,
+                1024,
+                0,
+                &mut sa,
+            )
+        };
+        if pipe == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
+            thread::sleep(Duration::from_secs(1));
+            continue;
+        }
+        let connected = unsafe { ConnectNamedPipe(pipe, std::ptr::null_mut()) } != 0
+            || unsafe { windows_sys::Win32::Foundation::GetLastError() } == 535;
+        if connected {
+            let mut buf = [0u8; 256];
+            let mut got = 0u32;
+            let ok = unsafe {
+                ReadFile(
+                    pipe,
+                    buf.as_mut_ptr(),
+                    (buf.len() - 1) as u32,
+                    &mut got,
+                    std::ptr::null_mut(),
+                )
+            } != 0;
+            let request = if ok {
+                String::from_utf8_lossy(&buf[..got as usize]).trim().to_string()
+            } else {
+                String::new()
+            };
+            let reply: String = match request.as_str() {
+                r if r == brand::MANAGER_PING_REQUEST => {
+                    format!("{} {}", brand::MANAGER_PONG, env!("CARGO_PKG_VERSION"))
+                }
+                r if r == brand::MANAGER_UPDATE_REQUEST => {
+                    if AGENT_RUNNING.swap(true, Ordering::SeqCst) {
+                        "OK BUSY".to_string()
+                    } else {
+                        let exe = trusted_system_exe();
+                        let started = exe.is_some_and(|exe| {
+                            std::process::Command::new(exe)
+                                .arg("--system-update-agent")
+                                .spawn()
+                                .is_ok()
+                        });
+                        if started {
+                            system_launcher_log("manager: update request accepted");
+                            let flag = &AGENT_RUNNING as *const AtomicBool as usize;
+                            let _ = flag;
+                            "OK UPDATE".to_string()
+                        } else {
+                            AGENT_RUNNING.store(false, Ordering::SeqCst);
+                            "ERR UPDATE".to_string()
+                        }
+                    }
+                }
+                _ => "ERR UNKNOWN".to_string(),
+            };
+            let bytes = reply.as_bytes();
+            let mut sent = 0u32;
+            unsafe {
+                WriteFile(
+                    pipe,
+                    bytes.as_ptr(),
+                    bytes.len() as u32,
+                    &mut sent,
+                    std::ptr::null_mut(),
+                );
+                FlushFileBuffers(pipe);
+                DisconnectNamedPipe(pipe);
+                CloseHandle(pipe);
+            }
+        } else {
+            unsafe { CloseHandle(pipe) };
+        }
+    }
+    #[allow(unreachable_code)]
+    {
+        let _ = &mut sa;
+    }
+}
+
+#[cfg(not(windows))]
+fn manager_serve_pipe() {}
+
+/// The restricted SYSTEM manager. It does not draw a window and it does not
+/// trust user-owned scripts, helpers, settings or repositories. It only starts
+/// the normal user app in the signed-in desktop and accepts PING or UPDATE on
+/// its fixed local pipe. UPDATE starts the headless update agent.
+#[cfg(windows)]
+fn system_manager() {
+    use std::collections::HashSet;
+    use windows_sys::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId;
+    if !current_process_is_system() {
+        system_launcher_log("manager stopped: this mode must run as SYSTEM");
+        return;
+    }
+    let Some(exe) = trusted_system_exe() else {
+        system_launcher_log("manager stopped: it must run from the machine-wide install folder");
+        return;
+    };
+    crate::setup_shared::lock_down_machine_root();
+    if !system_task_marker().is_file() {
+        let _ = fs::create_dir_all(brand::machine_data_root());
+        let _ = fs::write(system_task_marker(), "1");
+    }
+    system_launcher_log("manager started");
+    thread::spawn(manager_serve_pipe);
+    let mut launched: HashSet<u64> = HashSet::new();
+    loop {
+        if !system_task_marker().is_file() {
+            system_launcher_log("manager stopped: the system task was turned off");
+            return;
+        }
+        let mut wait = Duration::from_secs(1);
+        let session = unsafe { WTSGetActiveConsoleSessionId() };
+        if session != u32::MAX && session != 0 {
+            if let Some((_, auth)) = session_identity(session) {
+                if !launched.contains(&auth) {
+                    thread::sleep(Duration::from_millis(1500));
+                    let again = unsafe { WTSGetActiveConsoleSessionId() };
+                    if again == session
+                        && session_identity(session).map(|(_, a)| a) == Some(auth)
+                    {
+                        match launch_in_session(session, &exe) {
+                            Ok(pid) => {
+                                launched.insert(auth);
+                                system_launcher_log(&format!(
+                                    "started {} as the signed-in user in session {session} (pid {pid})",
+                                    brand::NAME
+                                ));
+                            }
+                            Err(e) => {
+                                system_launcher_log(&format!(
+                                    "could not start {} in session {session}: {e}",
+                                    brand::NAME
+                                ));
+                                wait = Duration::from_secs(5);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        thread::sleep(wait);
+    }
+}
+
+#[cfg(not(windows))]
+fn system_manager() {}
+
+/// Set a protected data and temp folder for the SYSTEM update agent. It never
+/// reads or writes the signed-in user's AppData, settings, scripts or helpers.
+fn prepare_system_agent_env() -> PathBuf {
+    let root = brand::machine_data_root().join("Manager");
+    let roaming = root.join("Roaming");
+    let local = root.join("Local");
+    let temp = root.join("Temp");
+    let profile = root.join("Profile");
+    let _ = fs::create_dir_all(&roaming);
+    let _ = fs::create_dir_all(&local);
+    let _ = fs::create_dir_all(&temp);
+    let _ = fs::create_dir_all(&profile);
+    std::env::set_var("APPDATA", &roaming);
+    std::env::set_var("LOCALAPPDATA", &local);
+    std::env::set_var("TEMP", &temp);
+    std::env::set_var("TMP", &temp);
+    std::env::set_var("USERPROFILE", &profile);
+    std::env::set_var("USERNAME", "SYSTEM");
+    crate::setup_shared::lock_down_machine_root();
+    root
+}
+
+/// Write the updater job in the protected manager folder, never in user AppData.
+fn write_system_updater_job(found: &FoundUpdate, dir: &Path) -> Result<(), String> {
+    let value = serde_json::json!({
+        "tag": found.tag,
+        "repo": brand::REPO,
+        "repos": [brand::REPO],
+        "uninstaller_url": found.uninstaller_asset(),
+        "rollback_url": found.asset_url("rollback.exe"),
+        "install_dir": brand::install_dir().to_string_lossy(),
+    });
+    fs::write(
+        dir.join("updater-job.json"),
+        serde_json::to_string_pretty(&value).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| format!("cannot write the updater job: {e}"))
+}
+
+/// Return the trusted installed updater, or download a fresh one into the
+/// protected manager staging folder. Nothing is taken from user AppData.
+fn ensure_system_updater(
+    found: &FoundUpdate,
+    dir: &Path,
+    expected_digest: Option<&str>,
+) -> Result<PathBuf, String> {
+    let installed = brand::install_dir().join("updater.exe");
+    if installed.is_file() {
+        return Ok(installed);
+    }
+    let from_manifest = manifest_updater_digest(found)?;
+    let expected = from_manifest
+        .or_else(|| found.updater_digest.clone())
+        .or_else(|| expected_digest.map(|d| d.trim().to_ascii_lowercase()));
+    let Some(expected) = expected.filter(|d| !d.is_empty()) else {
+        return Err(
+            "the release does not pin updater.exe with a SHA-256 digest (update.json updater_sha256)"
+                .to_string(),
+        );
+    };
+    if !is_sha256(&expected) {
+        return Err("the pinned updater.exe digest is not a valid SHA-256".to_string());
+    }
+    let url = found
+        .asset_url("updater.exe")
+        .ok_or("the release has no updater.exe")?;
+    let dest = dir.join("updater.exe");
+    let hash = download_release_program(url, &dest, None, 100_000)
+        .map_err(|e| format!("cannot download updater.exe: {e}"))?;
+    if !hash.eq_ignore_ascii_case(&expected) {
+        let _ = fs::remove_file(&dest);
+        return Err("downloaded updater.exe does not match its SHA-256 digest".to_string());
+    }
+    Ok(dest)
+}
+
+/// Headless SYSTEM update agent. It checks only the pinned official repository,
+/// verifies the release files, stages everything in protected ProgramData and
+/// runs the updater only with a protected script and job. It never starts the
+/// app as SYSTEM; after the update it starts the app as the signed-in user.
+#[cfg(windows)]
+fn system_update_agent() {
+    use windows_sys::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId;
+    if !current_process_is_system() || trusted_system_exe().is_none() {
+        system_launcher_log("update agent stopped: must run as SYSTEM from the install folder");
+        return;
+    }
+    crate::setup_shared::lock_down_machine_root();
+    // Remove any old per-user Modify ACE left by earlier builds before the
+    // update agent replaces executables in Program Files.
+    crate::setup_shared::lock_down_folder(&brand::machine_install_dir());
+    let _root = prepare_system_agent_env();
+    system_launcher_log("update agent started");
+    let result = run_system_update_agent();
+    match &result {
+        Ok(true) => system_launcher_log("update agent finished an update"),
+        Ok(false) => system_launcher_log("update agent: no newer release"),
+        Err(e) => system_launcher_log(&format!("update agent failed: {e}")),
+    }
+    // Let the old copy finish closing, then open the app as the signed-in user
+    // in the tray. It keeps that user's own AppData and settings.
+    let session = unsafe { WTSGetActiveConsoleSessionId() };
+    if session != u32::MAX && session != 0 {
+        if let Some(exe) = trusted_system_exe() {
+            thread::sleep(Duration::from_millis(1200));
+            match launch_in_session(session, &exe) {
+                Ok(pid) => system_launcher_log(&format!("update agent started app in session {session} (pid {pid})")),
+                Err(e) => system_launcher_log(&format!("update agent could not start app: {e}")),
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn system_update_agent() {}
+
+fn run_system_update_agent() -> Result<bool, String> {
+    let include_pre = env!("CARGO_PKG_VERSION").contains('-');
+    let choice = check_github_releases(&[brand::REPO.to_string()], include_pre)?;
+    let release = choice.target;
+    if !is_newer(&release.tag, env!("CARGO_PKG_VERSION")) {
+        return Ok(false);
+    }
+    let Some(exe_asset) = release.exe() else {
+        return Err(format!("release {} has no app exe", release.tag));
+    };
+    let found = FoundUpdate::new(&release, exe_asset);
+    let install = brand::install_dir();
+    let dir = update_dir();
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    let (plan, exe_hash) = prepare_update_plan(&found, &dir, &install)?;
+    let new_exe = dir.join("new.exe");
+    let hash = download_release_program(&found.exe, &new_exe, None, 500_000)
+        .map_err(|e| format!("update download failed: {e}"))?;
+    if let Some(expected) = &exe_hash {
+        if !hash.eq_ignore_ascii_case(expected) {
+            return Err("downloaded program does not match update.json exe_sha256".to_string());
+        }
+    } else if let Some(expected) = exe_asset.digest.as_deref() {
+        if !is_sha256(expected) || !hash.eq_ignore_ascii_case(expected) {
+            return Err("downloaded program does not match GitHub's sha256 digest".to_string());
+        }
+    }
+    if !program_has_version(&new_exe, &release.tag) {
+        return Err("downloaded program does not name the release version".to_string());
+    }
+    let _ = crate::payload::write_record(&brand::data_dir().join(crate::payload::RECORD_NAME));
+    let logs = brand::data_root().join("logs");
+    fs::create_dir_all(&logs).map_err(|e| format!("cannot create logs: {e}"))?;
+    let log = logs.join("update.log");
+    let versions = install.join("versions");
+    fs::create_dir_all(&versions).map_err(|e| format!("cannot create versions: {e}"))?;
+    // The agent may run from its protected copy. The file to replace is the
+    // installed app, which is not locked by the agent.
+    let current = install.join(brand::EXE);
+    let target = match &plan.exe_name {
+        Some(name) => install.join(name),
+        None => install.join(brand::EXE),
+    };
+    let target_version = plain_version(&release.tag);
+    write_rollback_journal(env!("CARGO_PKG_VERSION"), &target_version, &plan)?;
+    let batch = dir.join("apply-update.cmd");
+    apply_update_script(
+        &new_exe,
+        &plan,
+        &target_version,
+        env!("CARGO_PKG_VERSION"),
+        &current,
+        &target,
+        &batch,
+        false,
+        true,
+        &log,
+        &versions,
+    )?;
+    write_system_updater_job(&found, &dir)?;
+    let updater_digest = release
+        .asset("updater.exe")
+        .and_then(|a| a.digest.clone());
+    let updater = ensure_system_updater(&found, &dir, updater_digest.as_deref())?;
+    let session = unsafe { windows_sys::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId() };
+    if session != u32::MAX && session != 0 {
+        close_user_copies(session);
+        thread::sleep(Duration::from_millis(700));
+    }
+    let status = std::process::Command::new(&updater)
+        .args(["--script", &batch.to_string_lossy(), "--quiet"])
+        .status()
+        .map_err(|e| format!("cannot start updater.exe: {e}"))?;
+    if !status.success() {
+        return Err("updater.exe did not finish the update".to_string());
+    }
+    if updater != install.join("updater.exe") && updater.is_file() {
+        let _ = fs::copy(&updater, install.join("updater.exe"));
+    }
+    Ok(true)
 }
 
 /// Restart PowerGuard with administrator rights, and add `arg` to the new
@@ -3201,7 +3965,6 @@ fn open_bug_issue(s: &Settings, report: &str) -> Result<String, String> {
 /// Create a GitHub issue through the API with the user's token. Used by the
 /// automatic crash reporter when a token is set.
 fn post_github_issue(repo: &str, token: &str, title: &str, body: &str) -> Result<(), String> {
-    let url = format!("https://api.github.com/repos/{repo}/issues");
     let trimmed = if body.len() > 60000 {
         let mut cut = 60000;
         while !body.is_char_boundary(cut) {
@@ -3211,16 +3974,7 @@ fn post_github_issue(repo: &str, token: &str, title: &str, body: &str) -> Result
     } else {
         body.to_string()
     };
-    let payload = serde_json::json!({"title": title, "body": trimmed});
-    let request = ureq::post(&url)
-        .set("User-Agent", &format!("{}-Windows", brand::NAME))
-        .set("Accept", "application/vnd.github+json")
-        .set("Authorization", &format!("Bearer {token}"));
-    match request.send_json(payload) {
-        Ok(_) => Ok(()),
-        Err(ureq::Error::Status(c, _)) => Err(format!("GitHub returned HTTP {c}.")),
-        Err(ureq::Error::Transport(t)) => Err(transport_error(&t)),
-    }
+    github::GitHubClient::for_token(Some(token.to_string())).create_issue(repo, title, &trimmed)
 }
 
 /// Report a crash without user input. The report is saved first, then sent
@@ -5303,6 +6057,8 @@ struct Shared {
     tray_ok: AtomicBool,
     /// The state of the administrator logon task, so Settings shows the truth.
     admin_task: AtomicU8,
+    /// The state of the pre-sign-in SYSTEM task, shown in Settings.
+    system_task: AtomicU8,
     /// "Refresh" in the battery health card asks the health thread to read now.
     battery_health_want: AtomicBool,
 }
@@ -6286,6 +7042,331 @@ fn record_rollback(version: &str, path: &Path) {
     write_rollback_list(&list);
 }
 
+/// One file or folder change an update made, with the copy kept so a rollback
+/// can undo it. The marker is written by the update script only after the
+/// operation ran, so a failed or skipped step is never undone by mistake.
+#[derive(Clone, Serialize, Deserialize)]
+struct RollbackJournalOp {
+    kind: String,
+    from: Option<String>,
+    to: Option<String>,
+    stash: String,
+    marker: String,
+}
+
+/// The layout changes one update made when it moved the copy from `source` to
+/// `target`. A rollback reverses these changes, including folder renames.
+#[derive(Clone, Serialize, Deserialize)]
+struct RollbackJournal {
+    source: String,
+    target: String,
+    ops: Vec<RollbackJournalOp>,
+}
+
+fn rollback_ops_dir() -> PathBuf {
+    update_dir().join("rollback-ops")
+}
+
+fn rollback_stash_root(version: &str) -> PathBuf {
+    update_dir()
+        .join("rollback-stash")
+        .join(brand::version_folder(version))
+}
+
+fn rollback_journal_path(version: &str) -> PathBuf {
+    rollback_ops_dir().join(format!("{}.json", brand::version_folder(version)))
+}
+
+/// Record how to undo this update's file and folder changes. The script keeps
+/// its own backups under the stash folder before each change.
+fn write_rollback_journal(
+    source_version: &str,
+    target_version: &str,
+    plan: &UpdatePlan,
+) -> Result<(), String> {
+    let dir = rollback_ops_dir();
+    fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    let root = rollback_stash_root(source_version);
+    let mut ops = Vec::new();
+    for (i, op) in plan.ops.iter().enumerate() {
+        let stash = root.join(i.to_string());
+        let marker = root.join(format!("{i}.done"));
+        let (kind, from, to) = match op {
+            UpdateOp::Copy { to, .. } => (
+                "copy".to_string(),
+                None,
+                Some(to.to_string_lossy().to_string()),
+            ),
+            UpdateOp::Delete { path } => (
+                "delete".to_string(),
+                Some(path.to_string_lossy().to_string()),
+                None,
+            ),
+            UpdateOp::Rename { from, to } => (
+                "rename".to_string(),
+                Some(from.to_string_lossy().to_string()),
+                Some(to.to_string_lossy().to_string()),
+            ),
+        };
+        ops.push(RollbackJournalOp {
+            kind,
+            from,
+            to,
+            stash: stash.to_string_lossy().to_string(),
+            marker: marker.to_string_lossy().to_string(),
+        });
+    }
+    let journal = RollbackJournal {
+        source: source_version.to_string(),
+        target: target_version.to_string(),
+        ops,
+    };
+    let text = serde_json::to_string_pretty(&journal)
+        .map_err(|e| format!("cannot write the rollback journal: {e}"))?;
+    fs::write(rollback_journal_path(source_version), text)
+        .map_err(|e| format!("cannot write the rollback journal: {e}"))?;
+    Ok(())
+}
+
+/// Read every journal, newest modified first as a tie breaker.
+fn read_rollback_journals() -> Vec<RollbackJournal> {
+    let Ok(entries) = fs::read_dir(rollback_ops_dir()) else {
+        return Vec::new();
+    };
+    let mut files: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().map_or(false, |e| e.eq_ignore_ascii_case("json")))
+        .collect();
+    files.sort_by_key(|p| fs::metadata(p).and_then(|m| m.modified()).ok());
+    files.reverse();
+    files
+        .into_iter()
+        .filter_map(|p| fs::read_to_string(p).ok())
+        .filter_map(|text| serde_json::from_str::<RollbackJournal>(&text).ok())
+        .collect()
+}
+
+/// The journals to undo when going from `from` back to `to`, in the order they
+/// are reversed: the most recent update first, then earlier ones. This follows
+/// chained installs too (2.0.0 -> 1.5.0 -> 1.0.0).
+fn rollback_journals(from: &str, to: &str) -> Vec<RollbackJournal> {
+    let all = read_rollback_journals();
+    let mut out = Vec::new();
+    let mut current = from.to_string();
+    for _ in 0..32 {
+        if same_version(&current, to) {
+            break;
+        }
+        let Some(journal) = all
+            .iter()
+            .find(|j| same_version(&j.target, &current))
+            .cloned()
+        else {
+            break;
+        };
+        if same_version(&journal.source, &current) {
+            break;
+        }
+        current = journal.source.clone();
+        out.push(journal);
+    }
+    out
+}
+
+/// The exe name a kept build ran under, taken from its backup file name, for
+/// example `PowerGuard-0.42.0.exe` -> `PowerGuard.exe`.
+fn backup_exe_name(backup: &Path, version: &str) -> Option<String> {
+    let mut stem = backup.file_stem()?.to_string_lossy().to_string();
+    for suffix in ["-old2", "-old3"] {
+        if let Some(stripped) = stem.strip_suffix(suffix) {
+            stem = stripped.to_string();
+            break;
+        }
+    }
+    let want = version.trim().trim_start_matches(['v', 'V']);
+    if want.is_empty() {
+        return None;
+    }
+    for suffix in [format!("-{want}"), format!("-v{want}"), format!("-V{want}")] {
+        if let Some(prefix) = stem.strip_suffix(&suffix) {
+            let prefix = prefix.trim();
+            if !prefix.is_empty() {
+                return Some(format!("{prefix}.exe"));
+            }
+        }
+    }
+    None
+}
+
+/// Script lines that undo the journals' file and folder changes in reverse.
+fn rollback_layout_lines(journals: &[RollbackJournal]) -> String {
+    let mut script = String::new();
+    for (j, journal) in journals.iter().enumerate() {
+        for (k, op) in journal.ops.iter().rev().enumerate() {
+            let tag = format!("undo_{j}_{k}");
+            let done = format!("{tag}_done");
+            let stash = PathBuf::from(&op.stash);
+            let marker = PathBuf::from(&op.marker);
+            script.push_str(&format!(
+                "if not exist {} goto {done}\r\n",
+                quoted(&marker)
+            ));
+            match op.kind.as_str() {
+                "copy" => {
+                    let Some(to_text) = &op.to else {
+                        script.push_str(&format!("goto {done}\r\n:{done}\r\n"));
+                        continue;
+                    };
+                    let to = PathBuf::from(to_text);
+                    if let Some(parent) = to.parent() {
+                        script.push_str(&format!(
+                            "if not exist {} mkdir {} >nul 2>&1\r\n",
+                            quoted(parent),
+                            quoted(parent)
+                        ));
+                    }
+                    script.push_str(&format!(
+                        "if exist {} goto {tag}_dir\r\n",
+                        quoted_dir(&stash)
+                    ));
+                    script.push_str(&format!(
+                        "if exist {} goto {tag}_file\r\n",
+                        quoted(&stash)
+                    ));
+                    script.push_str(&format!(
+                        "if exist {} goto {tag}_rmdir\r\n",
+                        quoted_dir(&to)
+                    ));
+                    script.push_str(&format!(
+                        "if exist {} del /f /q {} >nul 2>&1\r\n",
+                        quoted(&to),
+                        quoted(&to)
+                    ));
+                    script.push_str(&format!("goto {done}\r\n"));
+                    script.push_str(&format!(":{tag}_rmdir\r\n"));
+                    script.push_str(&format!(
+                        "rmdir /s /q {} >nul 2>&1\r\n",
+                        quoted(&to)
+                    ));
+                    script.push_str(&format!("goto {done}\r\n"));
+                    script.push_str(&format!(":{tag}_dir\r\n"));
+                    script.push_str(&robocopy_line(&stash, &to));
+                    script.push_str(&format!("goto {done}\r\n"));
+                    script.push_str(&format!(":{tag}_file\r\n"));
+                    script.push_str(&format!(
+                        "copy /y {} {} >nul 2>&1\r\n",
+                        quoted(&stash),
+                        quoted(&to)
+                    ));
+                    script.push_str(&format!("goto {done}\r\n"));
+                }
+                "delete" => {
+                    let Some(from_text) = &op.from else {
+                        script.push_str(&format!("goto {done}\r\n:{done}\r\n"));
+                        continue;
+                    };
+                    let target = PathBuf::from(from_text);
+                    if let Some(parent) = target.parent() {
+                        script.push_str(&format!(
+                            "if not exist {} mkdir {} >nul 2>&1\r\n",
+                            quoted(parent),
+                            quoted(parent)
+                        ));
+                    }
+                    script.push_str(&format!(
+                        "if exist {} goto {tag}_dir\r\n",
+                        quoted_dir(&stash)
+                    ));
+                    script.push_str(&format!(
+                        "if exist {} goto {tag}_file\r\n",
+                        quoted(&stash)
+                    ));
+                    script.push_str(&format!("goto {done}\r\n"));
+                    script.push_str(&format!(":{tag}_dir\r\n"));
+                    script.push_str(&robocopy_line(&stash, &target));
+                    script.push_str(&format!("goto {done}\r\n"));
+                    script.push_str(&format!(":{tag}_file\r\n"));
+                    script.push_str(&format!(
+                        "copy /y {} {} >nul 2>&1\r\n",
+                        quoted(&stash),
+                        quoted(&target)
+                    ));
+                    script.push_str(&format!("goto {done}\r\n"));
+                }
+                "rename" => {
+                    let (Some(from_text), Some(to_text)) = (&op.from, &op.to) else {
+                        script.push_str(&format!("goto {done}\r\n:{done}\r\n"));
+                        continue;
+                    };
+                    let from = PathBuf::from(from_text);
+                    let to = PathBuf::from(to_text);
+                    if let Some(parent) = from.parent() {
+                        script.push_str(&format!(
+                            "if not exist {} mkdir {} >nul 2>&1\r\n",
+                            quoted(parent),
+                            quoted(parent)
+                        ));
+                    }
+                    script.push_str(&format!(
+                        "if exist {} move /y {} {} >nul 2>&1\r\n",
+                        quoted(&to),
+                        quoted(&to),
+                        quoted(&from)
+                    ));
+                    script.push_str(&format!(
+                        "if exist {} goto {tag}_dir\r\n",
+                        quoted_dir(&stash)
+                    ));
+                    script.push_str(&format!(
+                        "if exist {} goto {tag}_file\r\n",
+                        quoted(&stash)
+                    ));
+                    script.push_str(&format!("goto {done}\r\n"));
+                    script.push_str(&format!(":{tag}_dir\r\n"));
+                    if let Some(parent) = to.parent() {
+                        script.push_str(&format!(
+                            "if not exist {} mkdir {} >nul 2>&1\r\n",
+                            quoted(parent),
+                            quoted(parent)
+                        ));
+                    }
+                    script.push_str(&robocopy_line(&stash, &to));
+                    script.push_str(&format!("goto {done}\r\n"));
+                    script.push_str(&format!(":{tag}_file\r\n"));
+                    if let Some(parent) = to.parent() {
+                        script.push_str(&format!(
+                            "if not exist {} mkdir {} >nul 2>&1\r\n",
+                            quoted(parent),
+                            quoted(parent)
+                        ));
+                    }
+                    script.push_str(&format!(
+                        "copy /y {} {} >nul 2>&1\r\n",
+                        quoted(&stash),
+                        quoted(&to)
+                    ));
+                    script.push_str(&format!("goto {done}\r\n"));
+                }
+                _ => {
+                    script.push_str(&format!("goto {done}\r\n"));
+                }
+            }
+            script.push_str(&format!(":{done}\r\n"));
+        }
+    }
+    script
+}
+
+/// A quoted folder path with a trailing backslash, for `if exist` checks.
+fn quoted_dir(path: &Path) -> String {
+    let mut text = path.to_string_lossy().to_string();
+    if !text.ends_with('\\') {
+        text.push('\\');
+    }
+    format!("\"{text}\"")
+}
+
 fn previous_build() -> Option<(String, PathBuf)> {
     let dir = update_dir();
     let version = fs::read_to_string(dir.join("previous-version.txt"))
@@ -6348,6 +7429,14 @@ fn clean_update_leftovers() {
                 let _ = fs::remove_file(&path);
             }
         }
+    }
+    // Chained staging folders and their progress are only needed while
+    // updater.exe runs the chain.
+    let _ = fs::remove_dir_all(staging.join("chain"));
+    let _ = fs::remove_file(staging.join("chain-progress.txt"));
+    let _ = fs::remove_file(staging.join("updater-chain.json"));
+    for index in 0..32 {
+        let _ = fs::remove_file(staging.join(format!("apply-update-{index}.cmd")));
     }
 }
 
@@ -6540,6 +7629,7 @@ fn run_self_install(shared: Option<&Shared>) -> Result<(), String> {
         install_calculator: false,
         install_player: false,
         install_photos: false,
+        install_pack: false,
     };
     let has_uninstaller = setup_shared::install_self(&options, &mut |percent, step| {
         debug_log(format!("install: {step} ({:.0}%)", percent * 100.0));
@@ -6694,6 +7784,9 @@ fn admin_marker_set() -> bool {
 }
 
 fn set_admin_marker(on: bool) {
+    // A standard account cannot start elevated, so it never gets a marker that
+    // would make the next start ask for administrator rights.
+    let on = on && can_elevate();
     let path = admin_marker_path();
     if on {
         let _ = fs::create_dir_all(data_dir());
@@ -6729,10 +7822,283 @@ impl AdminTaskState {
     }
 }
 
-/// The logon task that starts PowerGuard with administrator rights. A Run key
-/// entry cannot do that without a UAC prompt, but a task with highest rights
-/// can. Making the task needs administrator rights once.
-fn apply_admin_task(enable: bool, hidden: bool) -> AdminTaskState {
+/// The security identifier of the account running this copy, read from
+/// `whoami`. A task uses it so a Microsoft account and a local account both
+/// work, whatever language Windows uses.
+fn current_user_sid() -> Option<String> {
+    use std::os::windows::process::CommandExt;
+    let out = std::process::Command::new(system32_tool("whoami.exe"))
+        .args(["/user", "/fo", "csv", "/nh"])
+        .creation_flags(0x0800_0000)
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.split('"')
+        .map(str::trim)
+        .find(|part| part.starts_with("S-1-") && !part.contains(' '))
+        .map(str::to_string)
+}
+
+fn xml_escape(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+/// The task XML for the administrator logon task. `AllAccounts` uses the
+/// built-in Users group as the principal: Windows then starts one copy for
+/// every account when it signs in, with administrator rights for accounts in
+/// Administrators and normal rights for the other accounts.
+fn admin_task_xml(command: &Path, hidden: bool, all_users: bool) -> Option<String> {
+    let principal = if all_users {
+        "<GroupId>S-1-5-32-545</GroupId>".to_string()
+    } else {
+        let sid = current_user_sid().or_else(|| {
+            let user = std::env::var("USERNAME").ok()?;
+            let domain = std::env::var("USERDOMAIN").unwrap_or_default();
+            if user.is_empty() {
+                None
+            } else if domain.is_empty() {
+                Some(user)
+            } else {
+                Some(format!("{domain}\\{user}"))
+            }
+        })?;
+        format!("<UserId>{}</UserId>", xml_escape(&sid))
+    };
+    let args = if hidden { "--background" } else { "--minimized" };
+    Some(format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n\
+<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n\
+  <RegistrationInfo>\r\n\
+    <Description>{} starts at sign-in</Description>\r\n\
+  </RegistrationInfo>\r\n\
+  <Triggers>\r\n\
+    <LogonTrigger>\r\n\
+      <Enabled>true</Enabled>\r\n\
+      <Delay>PT2S</Delay>\r\n\
+    </LogonTrigger>\r\n\
+  </Triggers>\r\n\
+  <Principals>\r\n\
+    <Principal id=\"Author\">\r\n\
+      {principal}\r\n\
+      <RunLevel>HighestAvailable</RunLevel>\r\n\
+    </Principal>\r\n\
+  </Principals>\r\n\
+  <Settings>\r\n\
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n\
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\r\n\
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\r\n\
+    <AllowHardTerminate>true</AllowHardTerminate>\r\n\
+    <StartWhenAvailable>true</StartWhenAvailable>\r\n\
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>\r\n\
+    <IdleSettings>\r\n\
+      <StopOnIdleEnd>false</StopOnIdleEnd>\r\n\
+      <RestartOnIdle>false</RestartOnIdle>\r\n\
+    </IdleSettings>\r\n\
+    <AllowStartOnDemand>true</AllowStartOnDemand>\r\n\
+    <Enabled>true</Enabled>\r\n\
+    <Hidden>false</Hidden>\r\n\
+    <RunOnlyIfIdle>false</RunOnlyIfIdle>\r\n\
+    <WakeToRun>false</WakeToRun>\r\n\
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\r\n\
+    <Priority>7</Priority>\r\n\
+  </Settings>\r\n\
+  <Actions Context=\"Author\">\r\n\
+    <Exec>\r\n\
+      <Command>{}</Command>\r\n\
+      <Arguments>{}</Arguments>\r\n\
+    </Exec>\r\n\
+  </Actions>\r\n\
+</Task>\r\n",
+        xml_escape(brand::NAME),
+        xml_escape(&command.display().to_string()),
+        args
+    ))
+}
+
+/// The boot task for the pre-sign-in option. It runs the small restricted
+/// Titanium manager as LocalSystem. The manager opens the normal app with the
+/// signed-in user's own token and accepts only fixed privileged requests.
+fn system_task_xml(command: &Path) -> Option<String> {
+    Some(format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n\
+<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n\
+  <RegistrationInfo>\r\n\
+    <Description>{} restricted system manager</Description>\r\n\
+  </RegistrationInfo>\r\n\
+  <Triggers>\r\n\
+    <BootTrigger>\r\n\
+      <Enabled>true</Enabled>\r\n\
+      <Delay>PT2S</Delay>\r\n\
+    </BootTrigger>\r\n\
+  </Triggers>\r\n\
+  <Principals>\r\n\
+    <Principal id=\"Author\">\r\n\
+      <UserId>S-1-5-18</UserId>\r\n\
+      <RunLevel>HighestAvailable</RunLevel>\r\n\
+    </Principal>\r\n\
+  </Principals>\r\n\
+  <Settings>\r\n\
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n\
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\r\n\
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\r\n\
+    <AllowHardTerminate>true</AllowHardTerminate>\r\n\
+    <StartWhenAvailable>true</StartWhenAvailable>\r\n\
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>\r\n\
+    <IdleSettings>\r\n\
+      <StopOnIdleEnd>false</StopOnIdleEnd>\r\n\
+      <RestartOnIdle>false</RestartOnIdle>\r\n\
+    </IdleSettings>\r\n\
+    <AllowStartOnDemand>true</AllowStartOnDemand>\r\n\
+    <Enabled>true</Enabled>\r\n\
+    <Hidden>false</Hidden>\r\n\
+    <RunOnlyIfIdle>false</RunOnlyIfIdle>\r\n\
+    <WakeToRun>false</WakeToRun>\r\n\
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\r\n\
+    <Priority>7</Priority>\r\n\
+  </Settings>\r\n\
+  <Actions Context=\"Author\">\r\n\
+    <Exec>\r\n\
+      <Command>{}</Command>\r\n\
+      <Arguments>--system-manager</Arguments>\r\n\
+    </Exec>\r\n\
+  </Actions>\r\n\
+</Task>\r\n",
+        xml_escape(brand::NAME),
+        xml_escape(&command.display().to_string())
+    ))
+}
+
+fn system_task_marker() -> PathBuf {
+    brand::machine_data_root().join("system-task.txt")
+}
+
+fn system_task_query() -> Option<String> {
+    use std::os::windows::process::CommandExt;
+    let out = std::process::Command::new(system32_tool("schtasks.exe"))
+        .args(["/query", "/tn", &brand::system_task_name(), "/xml"])
+        .creation_flags(0x0800_0000)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+fn system_task_installed() -> bool {
+    if let Some(xml) = system_task_query() {
+        let manager = brand::machine_install_dir().join(brand::MANAGER_EXE);
+        return xml.contains("S-1-5-18")
+            && xml.contains("BootTrigger")
+            && xml.contains("--system-manager")
+            && xml.contains(&manager.display().to_string());
+    }
+    // A standard account may not be allowed to read the task. The protected
+    // marker only reports state; apply_system_task always checks the real task.
+    system_task_marker().is_file()
+}
+
+/// Make or remove the boot task that runs the restricted manager. The task
+/// always points at the machine-wide Titanium.exe, never a user-writable copy.
+fn apply_system_task(enable: bool) -> AdminTaskState {
+    let name = brand::system_task_name();
+    if !is_elevated() {
+        debug_log("system task: administrator rights are needed to change the pre-sign-in task");
+        return if enable {
+            AdminTaskState::NoRights
+        } else {
+            AdminTaskState::Off
+        };
+    }
+    use std::os::windows::process::CommandExt;
+    let schtasks = system32_tool("schtasks.exe");
+    let manager = brand::machine_install_dir().join(brand::MANAGER_EXE);
+    if !enable {
+        let _ = std::process::Command::new(&schtasks)
+            .args(["/delete", "/tn", &name, "/f"])
+            .creation_flags(0x0800_0000)
+            .status();
+        if system_task_query().is_some() {
+            debug_log("system task: Windows would not remove the pre-sign-in task");
+            return AdminTaskState::Failed;
+        }
+        let _ = fs::remove_file(system_task_marker());
+        debug_log("system task: removed the pre-sign-in task");
+        return AdminTaskState::Off;
+    }
+    let manager_version = format!("v{}", env!("CARGO_PKG_VERSION"));
+    if !brand::same_dir(&brand::exe_dir(), &brand::machine_install_dir())
+        || !manager.is_file()
+        || !program_has_version(&manager, &manager_version)
+    {
+        debug_log("system task: the app and current Titanium manager must be installed for all users before this option can be turned on");
+        return AdminTaskState::Failed;
+    }
+    crate::setup_shared::lock_down_machine_root();
+    crate::setup_shared::lock_down_folder(&brand::machine_install_dir());
+    let Some(xml) = system_task_xml(&manager) else {
+        return AdminTaskState::Failed;
+    };
+    let dir = brand::machine_data_root().join("System");
+    let _ = fs::create_dir_all(&dir);
+    crate::setup_shared::lock_down_folder(&dir);
+    let file = dir.join(format!("system-task-{}.xml", std::process::id()));
+    let mut bytes = vec![0xff, 0xfe];
+    for unit in xml.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    if let Err(e) = fs::write(&file, &bytes) {
+        debug_log(format!("system task: could not write the task file: {e}"));
+        return AdminTaskState::Failed;
+    }
+    let out = std::process::Command::new(&schtasks)
+        .args(["/create", "/tn", &name, "/xml", &file.to_string_lossy(), "/f"])
+        .creation_flags(0x0800_0000)
+        .output();
+    let _ = fs::remove_file(&file);
+    let made = out.as_ref().map_or(false, |o| o.status.success());
+    if !made {
+        let reason = out
+            .as_ref()
+            .map(|o| {
+                let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                if err.is_empty() {
+                    String::from_utf8_lossy(&o.stdout).trim().to_string()
+                } else {
+                    err
+                }
+            })
+            .unwrap_or_default();
+        debug_log(format!("system task: Windows would not create the pre-sign-in task: {reason}"));
+        return AdminTaskState::Failed;
+    }
+    let xml_back = system_task_query().unwrap_or_default();
+    if !xml_back.contains("S-1-5-18")
+        || !xml_back.contains("BootTrigger")
+        || !xml_back.contains("--system-manager")
+        || !xml_back.contains(&manager.display().to_string())
+    {
+        debug_log("system task: Windows returned a task with different settings");
+        let _ = std::process::Command::new(&schtasks)
+            .args(["/delete", "/tn", &name, "/f"])
+            .creation_flags(0x0800_0000)
+            .status();
+        return AdminTaskState::Failed;
+    }
+    let _ = fs::create_dir_all(brand::machine_data_root());
+    let _ = fs::write(system_task_marker(), "1");
+    debug_log("system task: the restricted manager task is ready");
+    AdminTaskState::Ready
+}
+
+/// Make or remove the logon task that starts the app at sign-in. The XML sets
+/// the battery rules and the principal in one step, so a task that refuses to
+/// start on battery is never left behind.
+fn apply_admin_task(enable: bool, hidden: bool, all_users: bool) -> AdminTaskState {
     let name = brand::NAME;
     if !enable {
         let _ = run_wait("schtasks.exe", &["/delete", "/tn", name, "/f"]);
@@ -6741,71 +8107,81 @@ fn apply_admin_task(enable: bool, hidden: bool) -> AdminTaskState {
     let Ok(exe) = std::env::current_exe() else {
         return AdminTaskState::Failed;
     };
-    let command = format!("\"{}\"{}", exe.display(), startup_arg(hidden));
-    let made = run_wait(
-        "schtasks.exe",
-        &[
+    let Some(xml) = admin_task_xml(&exe, hidden, all_users) else {
+        debug_log("autostart: could not find this Windows account for the logon task");
+        return AdminTaskState::Failed;
+    };
+    let file = std::env::temp_dir().join(format!("titanium-guard-task-{}.xml", std::process::id()));
+    let mut bytes = vec![0xff, 0xfe];
+    for unit in xml.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    if let Err(e) = fs::write(&file, &bytes) {
+        debug_log(format!("autostart: could not write the task file: {e}"));
+        return AdminTaskState::Failed;
+    }
+    use std::os::windows::process::CommandExt;
+    let out = std::process::Command::new("schtasks.exe")
+        .args([
             "/create",
             "/tn",
             name,
-            "/tr",
-            &command,
-            "/sc",
-            "onlogon",
-            "/rl",
-            "highest",
+            "/xml",
+            &file.to_string_lossy(),
             "/f",
-        ],
-    );
+        ])
+        .creation_flags(0x0800_0000)
+        .output();
+    let _ = fs::remove_file(&file);
+    let made = out.as_ref().map_or(false, |o| o.status.success());
     if !made {
-        debug_log("admin: could not make the logon task without administrator rights");
-        return AdminTaskState::NoRights;
-    }
-    // `schtasks` always makes a task that refuses to start on battery and stops
-    // when the PC goes on battery. A battery monitor must do neither, so the
-    // task is changed here, while this copy has the rights that made it.
-    let settings = admin_task_settings_script();
-    let output = {
-        use std::os::windows::process::CommandExt;
-        std::process::Command::new("powershell.exe")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-WindowStyle",
-                "Hidden",
-                "-Command",
-                settings.as_str(),
-            ])
-            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-            .output()
-    };
-    let changed = output.as_ref().map_or(false, |o| o.status.success());
-    if !changed {
-        let reason = output
+        let reason = out
             .as_ref()
-            .map(|o| String::from_utf8_lossy(&o.stderr).trim().to_string())
+            .map(|o| {
+                let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                if err.is_empty() {
+                    String::from_utf8_lossy(&o.stdout).trim().to_string()
+                } else {
+                    err
+                }
+            })
             .unwrap_or_default();
-        debug_log(if reason.is_empty() {
-            "admin: the logon task still refuses to start on battery".to_string()
+        debug_log(format!(
+            "autostart: could not make the logon task ({}): {reason}",
+            if all_users { "all accounts" } else { "this account" }
+        ));
+        return if is_elevated() {
+            AdminTaskState::Failed
         } else {
-            format!("admin: the logon task still refuses to start on battery: {reason}")
-        });
+            AdminTaskState::NoRights
+        };
+    }
+    let checked = std::process::Command::new("schtasks.exe")
+        .args(["/query", "/tn", name, "/xml"])
+        .creation_flags(0x0800_0000)
+        .output();
+    let xml_back = checked
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+        .unwrap_or_default();
+    if !xml_back.contains("HighestAvailable")
+        || (all_users && !xml_back.contains("S-1-5-32-545"))
+    {
+        debug_log("autostart: Windows returned a logon task with different settings");
         return AdminTaskState::Failed;
     }
-    debug_log("admin: the logon task starts at sign-in as administrator, on battery");
+    debug_log(format!(
+        "autostart: logon task ready for {} (administrator rights where available)",
+        if all_users { "all accounts" } else { "this account" }
+    ));
     AdminTaskState::Ready
 }
 
-/// A single-quoted PowerShell string, with an apostrophe in the text doubled.
+// Kept for tests that check the old PowerShell battery helper.
 fn powershell_quote(text: &str) -> String {
     text.replace('\'', "''")
 }
 
-/// The PowerShell that gives the logon task the battery settings a battery
-/// monitor needs, then checks the task Windows returned: start on battery, do
-/// not stop when the charger comes out, and start a missed sign-in when Windows
-/// can. `PT0S` means no time limit. A failed change exits with 1, so the caller
-/// can show the real state instead of hoping.
 fn admin_task_settings_script() -> String {
     let name = powershell_quote(brand::NAME);
     format!(
@@ -6832,6 +8208,62 @@ fn startup_arg(hidden: bool) -> &'static str {
     }
 }
 
+fn run_key(all_users: bool) -> &'static str {
+    if all_users {
+        r"HKLM\Software\Microsoft\Windows\CurrentVersion\Run"
+    } else {
+        r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run"
+    }
+}
+
+fn set_run_entry(all_users: bool, path: &str, hidden: bool) -> Result<(), String> {
+    let value = format!("\"{path}\"{}", startup_arg(hidden));
+    let out = {
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new("reg.exe")
+            .args([
+                "add",
+                run_key(all_users),
+                "/v",
+                brand::NAME,
+                "/t",
+                "REG_SZ",
+                "/d",
+                &value,
+                "/f",
+                "/reg:64",
+            ])
+            .creation_flags(0x0800_0000)
+            .output()
+    };
+    match out {
+        Ok(o) if o.status.success() => Ok(()),
+        Ok(o) => {
+            let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+            Err(if err.is_empty() {
+                "reg.exe failed".to_string()
+            } else {
+                err
+            })
+        }
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn delete_run_entry(all_users: bool) {
+    let _ = run_wait(
+        "reg.exe",
+        &[
+            "delete",
+            run_key(all_users),
+            "/v",
+            brand::NAME,
+            "/f",
+            "/reg:64",
+        ],
+    );
+}
+
 fn apply_autostart(
     enable: bool,
     hidden: bool,
@@ -6844,60 +8276,46 @@ fn apply_autostart(
     let Some(path) = exe.to_str() else {
         return AdminTaskState::Failed;
     };
-    let args = startup_args(hidden);
-    // This account only: the per-user Run entry, which needs no rights.
-    let built = auto_launch::AutoLaunchBuilder::new()
-        .set_app_name(brand::NAME)
-        .set_app_path(path)
-        .set_args(&args)
-        .build();
-    if let Ok(al) = built {
-        if enable && !all_users && !as_admin {
-            let _ = al.enable();
+    if !enable {
+        // This account's own entry always goes. A shared all-account entry and
+        // the logon task are only changed by an administrator, so another user
+        // signing in with default settings cannot turn startup off for everyone.
+        delete_run_entry(false);
+        if all_users || as_admin || is_elevated() {
+            delete_run_entry(true);
+            apply_admin_task(false, hidden, all_users);
+        }
+        return AdminTaskState::Off;
+    }
+    if as_admin {
+        // A Run entry starts without rights. One logon task replaces both Run
+        // entries, so every account still gets one copy and administrators get
+        // it elevated without a UAC prompt.
+        delete_run_entry(false);
+        delete_run_entry(true);
+        return apply_admin_task(true, hidden, all_users);
+    }
+    // No administrator rights: remove the task from an earlier choice and use
+    // a Run entry for the selected accounts.
+    apply_admin_task(false, hidden, all_users);
+    delete_run_entry(!all_users);
+    let target_all = all_users;
+    if let Err(e) = set_run_entry(target_all, path, hidden) {
+        debug_log(format!(
+            "autostart: could not add the {} entry: {e}",
+            if target_all { "all-accounts" } else { "this-account" }
+        ));
+        return if is_elevated() {
+            AdminTaskState::Failed
         } else {
-            let _ = al.disable();
-        }
+            AdminTaskState::NoRights
+        };
     }
-    // All accounts: the machine-wide Run entry. Windows only lets an
-    // administrator write there, so a failure is expected without elevation.
-    const ALL_USERS_KEY: &str = r"HKLM\Software\Microsoft\Windows\CurrentVersion\Run";
-    if enable && all_users && !as_admin {
-        let value = format!("\"{path}\"{}", startup_arg(hidden));
-        if !run_wait(
-            "reg.exe",
-            &[
-                "add",
-                ALL_USERS_KEY,
-                "/v",
-                brand::NAME,
-                "/t",
-                "REG_SZ",
-                "/d",
-                &value,
-                "/f",
-                "/reg:64",
-            ],
-        ) {
-            debug_log("autostart: no rights to add the all-accounts entry");
-        }
-    } else {
-        // Remove an entry from an earlier choice. Without rights this simply
-        // fails, which leaves no more than a harmless leftover.
-        let _ = run_wait(
-            "reg.exe",
-            &[
-                "delete",
-                ALL_USERS_KEY,
-                "/v",
-                brand::NAME,
-                "/f",
-                "/reg:64",
-            ],
-        );
-    }
-    // A Run entry would start without rights, so an administrator logon task
-    // takes its place. Turning the setting off removes the task again.
-    apply_admin_task(as_admin && enable, hidden)
+    debug_log(format!(
+        "autostart: Run entry ready for {}",
+        if target_all { "all accounts" } else { "this account" }
+    ));
+    AdminTaskState::Ready
 }
 
 #[cfg(windows)]
@@ -7119,7 +8537,9 @@ struct Release {
 
 impl Release {
     fn asset(&self, name: &str) -> Option<&ReleaseAsset> {
-        self.assets.iter().find(|a| a.name.eq_ignore_ascii_case(name))
+        self.assets
+            .iter()
+            .find(|a| github_public::same_asset(&a.name, name))
     }
 
     /// The app itself: the normal PowerGuard exe. Other `.exe` assets such as
@@ -7196,10 +8616,9 @@ fn release_allowed(release: &Release, include_prerelease: bool) -> bool {
 }
 
 /// The next release to install, in version order. When several newer releases
-/// exist, the lowest version above `running` wins, so a copy steps through each
-/// release in turn instead of jumping from 0.43.0 to 0.50.0. A release with the
-/// app attached wins over a higher one that has no exe, so one bad upload does
-/// not block the channel. With no newer release, return the highest one so the
+/// exist, the lowest version above `running` wins. A release with the app
+/// attached wins over a higher one that has no exe, so one bad upload does not
+/// block the channel. With no newer release, return the highest one so the
 /// check can still report that the copy is up to date.
 fn next_release(releases: Vec<Release>, running: &str) -> Option<Release> {
     let ranked: Vec<(Version, Release)> = releases
@@ -7240,7 +8659,9 @@ fn next_release(releases: Vec<Release>, running: &str) -> Option<Release> {
     })
 }
 
-/// A newer release the app knows how to install.
+/// The versions to install, in order, when a copy is behind several releases.
+/// Each release keeps its own exe, manifest and assets so `updater.exe` can
+/// install every step in one run before it starts the app.
 #[derive(Clone)]
 struct FoundUpdate {
     tag: String,
@@ -7253,6 +8674,14 @@ struct FoundUpdate {
     manifest: Option<String>,
     signature: Option<String>,
     assets: Vec<(String, String)>,
+    /// GitHub's own digest for `updater.exe`, when the release source has one.
+    updater_digest: Option<String>,
+    /// True when the release is marked critical or emergency, so it installs
+    /// even when automatic installs and bug fixes are switched off.
+    critical: bool,
+    /// Every release to install, lowest first, ending with this release. A
+    /// single release leaves this empty.
+    chain: Vec<FoundUpdate>,
 }
 
 impl FoundUpdate {
@@ -7272,13 +8701,18 @@ impl FoundUpdate {
                 .iter()
                 .map(|a| (a.name.clone(), a.url.clone()))
                 .collect(),
+            updater_digest: release
+                .asset("updater.exe")
+                .and_then(|a| a.digest.clone()),
+            critical: false,
+            chain: Vec::new(),
         }
     }
 
     fn asset_url(&self, name: &str) -> Option<&str> {
         self.assets
             .iter()
-            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .find(|(n, _)| github_public::same_asset(n, name))
             .map(|(_, u)| u.as_str())
     }
 
@@ -7329,6 +8763,7 @@ struct UpdateInfo {
     body: String,
     size: u64,
     prerelease: bool,
+    critical: bool,
 }
 
 /// The newest release of `repo`.
@@ -7351,185 +8786,388 @@ fn transport_error(error: &ureq::Transport) -> String {
     }
 }
 
-/// The newest eligible release. The list is read for both channels, because
-/// `/latest` can return a release tagged `-beta.1` when its pre-release box was
-/// missed. The normal channel filters those tags out, and the beta channel uses
-/// the highest version so a beta fix is found.
-fn check_github_release(repo: &str, include_prerelease: bool) -> Result<Release, String> {
-    let json = github_json(&format!(
-        "https://api.github.com/repos/{repo}/releases?per_page=100"
-    ))?;
-    let list = json
-        .as_array()
-        .ok_or("GitHub sent something unexpected for the release list.")?;
-    let mut releases = Vec::new();
-    for item in list {
-        if item.get("draft").and_then(|v| v.as_bool()) == Some(true) {
-            continue;
+/// Convert a release read from the public GitHub pages into the app's release
+/// type. Asset links are the normal browser download URLs.
+fn release_from_public(release: github_public::PublicRelease) -> Release {
+    let tag = release.tag;
+    Release {
+        name: if release.name.trim().is_empty() {
+            tag.clone()
+        } else {
+            release.name
+        },
+        tag,
+        published: release.published,
+        body: release.body,
+        prerelease: release.prerelease,
+        assets: release
+            .assets
+            .into_iter()
+            .map(|a| ReleaseAsset {
+                name: a.name,
+                url: a.url,
+                digest: a.digest,
+                size: 0,
+            })
+            .collect(),
+    }
+}
+
+/// Convert a release returned by the shared octocrab client.
+fn release_from_github(release: github::Release) -> Release {
+    Release {
+        tag: release.tag,
+        name: release.name,
+        published: release.published,
+        body: release.body,
+        prerelease: release.prerelease,
+        assets: release
+            .assets
+            .into_iter()
+            .map(|a| ReleaseAsset {
+                name: a.name,
+                url: a.browser_download_url,
+                digest: a.digest,
+                size: a.size,
+            })
+            .collect(),
+    }
+}
+
+/// True when release text marks a critical or emergency update. Release notes
+/// can use `[critical]`, `[emergency]`, `critical: true` or `emergency: true`.
+fn text_marks_critical(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    for marker in [
+        "[critical]",
+        "[emergency]",
+        "critical: true",
+        "critical: yes",
+        "emergency: true",
+        "emergency: yes",
+        "critical update",
+        "emergency update",
+        "critical fix",
+        "emergency fix",
+        "security emergency",
+    ] {
+        if lower.contains(marker) {
+            return true;
         }
-        if let Ok(release) = parse_release(item) {
-            if release_allowed(&release, include_prerelease) {
-                releases.push(release);
+    }
+    false
+}
+
+/// Read the critical marker from a release's `update.json`, when it has one.
+/// The manifest is checked with the same signature rules as an install, so an
+/// unsigned manifest cannot force a critical install on a signed build.
+fn manifest_marks_critical(release: &Release) -> bool {
+    let Some(manifest) = release.manifest() else {
+        return false;
+    };
+    let dir = update_dir();
+    if fs::create_dir_all(&dir).is_err() {
+        return false;
+    }
+    let file = dir.join("critical-check.json");
+    let _ = fs::remove_file(&file);
+    if download_release_file(&manifest.url, &file, None).is_err() {
+        let _ = fs::remove_file(&file);
+        return false;
+    }
+    let bytes = fs::read(&file).unwrap_or_default();
+    if updates_must_be_signed() {
+        let Some(sig) = release.signature() else {
+            let _ = fs::remove_file(&file);
+            return false;
+        };
+        let sig_file = dir.join("critical-check.sig");
+        let sig_ok = download_release_file(&sig.url, &sig_file, None)
+            .ok()
+            .and_then(|_| fs::read_to_string(&sig_file).ok())
+            .map_or(false, |text| verify_manifest_signature(&bytes, &text).is_ok());
+        let _ = fs::remove_file(&sig_file);
+        if !sig_ok {
+            let _ = fs::remove_file(&file);
+            return false;
+        }
+    }
+    let critical = serde_json::from_slice::<serde_json::Value>(&bytes)
+        .map(|json| manifest_is_critical(&json))
+        .unwrap_or(false);
+    let _ = fs::remove_file(&file);
+    critical
+}
+
+/// True when `update.json` marks this release critical or emergency.
+fn manifest_is_critical(json: &serde_json::Value) -> bool {
+    for key in ["critical", "emergency", "force"] {
+        if json.get(key).and_then(|v| v.as_bool()) == Some(true) {
+            return true;
+        }
+    }
+    for key in ["severity", "type", "kind", "update_type", "priority"] {
+        if let Some(text) = json.get(key).and_then(|v| v.as_str()) {
+            let low = text.trim().to_ascii_lowercase();
+            if low == "critical" || low == "emergency" || low == "urgent" {
+                return true;
             }
         }
     }
-    next_release(releases, env!("CARGO_PKG_VERSION")).ok_or_else(|| {
-        if include_prerelease {
+    false
+}
+
+/// The release an update should end on: the highest newer release with an exe.
+/// When none has an exe, the highest newer release is returned so the check can
+/// report that the upload is incomplete.
+fn target_release(releases: Vec<Release>, running: &str) -> Option<Release> {
+    let ranked: Vec<(Version, Release)> = releases
+        .into_iter()
+        .filter_map(|release| Version::parse(&release.tag).map(|version| (version, release)))
+        .collect();
+    if ranked.is_empty() {
+        return None;
+    }
+    if let Some(now) = Version::parse(running) {
+        let newer: Vec<&(Version, Release)> = ranked.iter().filter(|(v, _)| v > &now).collect();
+        if !newer.is_empty() {
+            if let Some((_, release)) = newer
+                .iter()
+                .filter(|(_, release)| release.exe().is_some())
+                .max_by(|(a, _), (b, _)| a.cmp(b))
+            {
+                return Some(release.clone());
+            }
+            return newer
+                .iter()
+                .max_by(|(a, _), (b, _)| a.cmp(b))
+                .map(|(_, release)| release.clone());
+        }
+    }
+    ranked
+        .iter()
+        .filter(|(_, release)| release.exe().is_some())
+        .max_by(|(a, _), (b, _)| a.cmp(b))
+        .map(|(_, release)| release.clone())
+        .or_else(|| {
+            ranked
+                .into_iter()
+                .max_by(|(a, _), (b, _)| a.cmp(b))
+                .map(|(_, release)| release)
+        })
+}
+
+/// Every release to install in one updater run, lowest first, ending at the
+/// target release. Releases without an exe are skipped because they cannot be
+/// installed. When the copy is up to date this is empty.
+fn release_chain(releases: &[Release], running: &str, target: &Release) -> Vec<Release> {
+    let (Some(now), Some(end)) = (Version::parse(running), Version::parse(&target.tag)) else {
+        return Vec::new();
+    };
+    let mut chain: Vec<(Version, Release)> = releases
+        .iter()
+        .filter_map(|release| {
+            let version = Version::parse(&release.tag)?;
+            (version > now && version <= end && release.exe().is_some())
+                .then(|| (version, release.clone()))
+        })
+        .collect();
+    chain.sort_by(|a, b| a.0.cmp(&b.0));
+    chain.into_iter().map(|(_, release)| release).collect()
+}
+
+/// What one update check found: the release to land on, the ordered chain of
+/// releases to install, and whether the target is critical or emergency.
+struct ReleaseChoice {
+    target: Release,
+    chain: Vec<Release>,
+}
+
+/// Check every configured repository without spending GitHub API quota. The
+/// normal channel reads the `/releases/latest` redirect; the beta and dev
+/// channel reads the public Atom feed. Only when a newer release exists are
+/// the public release details read.
+fn check_github_releases(
+    repos: &[String],
+    include_prerelease: bool,
+) -> Result<ReleaseChoice, String> {
+    check_github_releases_mode(repos, include_prerelease, false)
+}
+
+fn check_github_releases_mode(
+    repos: &[String],
+    include_prerelease: bool,
+    latest_only: bool,
+) -> Result<ReleaseChoice, String> {
+    let running = env!("CARGO_PKG_VERSION");
+    let now = Version::parse(running);
+    let user_agent = format!("{}-updater", brand::NAME);
+    let token = github_token();
+    let mut candidates: Vec<(String, String)> = Vec::new();
+    let mut latest: Vec<(String, String)> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+    let mut asked = 0usize;
+    for repo in repos {
+        asked += 1;
+        match github_public::tags_for_channel(repo, include_prerelease, &user_agent, token.as_deref()) {
+            Ok(tags) => {
+                if let Some(first) = tags.first() {
+                    latest.push((repo.clone(), first.clone()));
+                }
+                for tag in tags {
+                    if !include_prerelease && tag.trim_start_matches(['v', 'V']).contains('-') {
+                        continue;
+                    }
+                    if !candidates
+                        .iter()
+                        .any(|(_, kept)| kept.eq_ignore_ascii_case(&tag))
+                    {
+                        candidates.push((repo.clone(), tag));
+                    }
+                }
+            }
+            Err(e) => errors.push(format!("{repo}: {e}")),
+        }
+    }
+    if asked > 0 && errors.len() == asked {
+        return Err(errors.join(" "));
+    }
+    let pool = if latest_only { &latest } else { &candidates };
+    let mut ranked: Vec<(Version, String, String)> = pool
+        .iter()
+        .filter_map(|(repo, tag)| Version::parse(tag).map(|v| (v, repo.clone(), tag.clone())))
+        .collect();
+    ranked.sort_by(|a, b| a.0.cmp(&b.0));
+    if ranked.is_empty() {
+        return Err(if include_prerelease {
             "GitHub has no published release with a version tag for that repository. Publish one."
         } else {
             "GitHub has no normal release with a version tag for that repository. Publish a normal release."
         }
-        .to_string()
-    })
+        .to_string());
+    }
+    let allowed = |v: &Version| include_prerelease || !v.is_prerelease();
+    let target_entry = ranked
+        .iter()
+        .rev()
+        .find(|(v, _, _)| allowed(v) && now.as_ref().map_or(true, |n| v > n))
+        .cloned()
+        .or_else(|| ranked.iter().rev().find(|(v, _, _)| allowed(v)).cloned());
+    let Some((target_ver, target_repo, target_tag)) = target_entry else {
+        return Err("GitHub has no normal release with a version tag for that repository. Publish a normal release."
+            .to_string());
+    };
+    let newer = now.as_ref().map_or(false, |n| &target_ver > n);
+    if !newer {
+        return Ok(ReleaseChoice {
+            target: Release {
+                tag: target_tag.clone(),
+                name: target_tag,
+                published: String::new(),
+                body: String::new(),
+                prerelease: target_ver.is_prerelease(),
+                assets: Vec::new(),
+            },
+            chain: Vec::new(),
+        });
+    }
+    let mut wanted: Vec<(String, String)> = if latest_only {
+        vec![(target_repo, target_tag.clone())]
+    } else {
+        ranked
+            .iter()
+            .filter(|(v, _, _)| allowed(v) && now.as_ref().map_or(true, |n| v > n) && v <= &target_ver)
+            .map(|(_, repo, tag)| (repo.clone(), tag.clone()))
+            .collect()
+    };
+    let mut releases: Vec<Release> = Vec::new();
+    for (repo, tag) in wanted.drain(..) {
+        match github_public::release_for_tag(&repo, &tag, &user_agent, token.as_deref()) {
+            Ok(public) => {
+                let release = release_from_public(public);
+                if !releases
+                    .iter()
+                    .any(|kept| same_version(&kept.tag, &release.tag))
+                {
+                    releases.push(release);
+                }
+            }
+            Err(e) if tag.eq_ignore_ascii_case(&target_tag) => {
+                return Err(format!("{repo}: {e}"));
+            }
+            Err(_) => {}
+        }
+    }
+    let target = releases
+        .iter()
+        .find(|r| r.tag.eq_ignore_ascii_case(&target_tag))
+        .cloned()
+        .ok_or_else(|| format!("GitHub has no release details for {target_tag}."))?;
+    let chain = if latest_only {
+        Vec::new()
+    } else {
+        release_chain(&releases, running, &target)
+    };
+    Ok(ReleaseChoice { target, chain })
 }
 
 /// The release tagged `v<version>`, else the latest one, so a build that was
-/// never published (a local build) can still restore files.
+/// never published (a local build) can still restore files. Uses the shared
+/// octocrab client.
 fn release_for_version(repo: &str, version: &str) -> Result<Release, String> {
-    let tag = format!(
-        "https://api.github.com/repos/{repo}/releases/tags/v{}",
-        version.trim_start_matches(['v', 'V'])
-    );
-    match github_release(&tag) {
-        Ok(release) => Ok(release),
-        Err(e) if e.contains("(404)") => {
-            github_release(&format!("https://api.github.com/repos/{repo}/releases/latest"))
-        }
+    let client = github_client();
+    let tag = format!("v{}", version.trim_start_matches(['v', 'V']));
+    match client.release_by_tag(repo, &tag) {
+        Ok(release) => Ok(release_from_github(release)),
+        Err(e) if e.contains("(404)") => client
+            .latest_release(repo)
+            .map(release_from_github),
         Err(e) => Err(e),
     }
 }
 
 /// The name and description of one release, for the what's-new window after an
-/// update. The release body is the changelog, in the project's own words.
+/// update. The release body is the changelog, in the project's own words. Uses
+/// the shared octocrab client and returns the raw Markdown body for the rich
+/// text renderer.
 fn release_notes(repo: &str, version: &str) -> Result<(String, String), String> {
     let tag = version.trim_start_matches(['v', 'V']);
-    let url = format!("https://api.github.com/repos/{repo}/releases/tags/v{tag}");
-    let req = github_auth(
-        ureq::get(&url)
-            .set("User-Agent", &format!("{}-updater", brand::NAME))
-            .set("Accept", "application/vnd.github+json"),
-    );
-    let resp = req
-        .call()
-        .map_err(|e| format!("could not read the release: {e}"))?;
-    let body = resp
-        .into_string()
-        .map_err(|e| format!("could not read the release: {e}"))?;
-    let json: serde_json::Value =
-        serde_json::from_str(&body).map_err(|e| format!("unexpected release data: {e}"))?;
-    let name = json
-        .get("name")
-        .and_then(|v| v.as_str())
-        .filter(|n| !n.trim().is_empty())
-        .unwrap_or(tag)
-        .to_string();
-    let notes = json
-        .get("body")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    Ok((name, notes))
+    let release = github_client()
+        .release_by_tag(repo, &format!("v{tag}"))
+        .map(release_from_github)?;
+    let name = if release.name.trim().is_empty() {
+        tag.to_string()
+    } else {
+        release.name
+    };
+    Ok((name, release.body))
 }
 
-/// Fetch one GitHub API answer as JSON. The errors say what a person can do:
-/// wait out a rate limit or publish a release.
-fn github_json(url: &str) -> Result<serde_json::Value, String> {
-    let req = github_auth(
-        ureq::get(url)
-            .set("User-Agent", &format!("{}-updater", brand::NAME))
-            .set("Accept", "application/vnd.github+json"),
-    );
-    let resp = req.call().map_err(|e| match e {
-        ureq::Error::Status(401, _) => "GitHub rejected the request (401).".to_string(),
-        ureq::Error::Status(403, _) => {
-            "GitHub returned 403: the rate limit is reached, or the repository is private. Wait an hour, or check that the repository is public and has releases."
-                .to_string()
-        }
-        ureq::Error::Status(404, _) => {
-            "GitHub has no release for that repository (404). Publish one.".to_string()
-        }
-        ureq::Error::Status(c, _) if c >= 500 => {
-            format!("The update server is having trouble right now (HTTP {c}).")
-        }
-        ureq::Error::Status(c, _) => format!("GitHub returned HTTP {c}."),
-        ureq::Error::Transport(t) => transport_error(&t),
-    })?;
-    let body = resp
-        .into_string()
-        .map_err(|e| format!("Could not read GitHub's answer: {e}"))?;
-    serde_json::from_str(&body).map_err(|e| format!("GitHub sent something unexpected: {e}"))
+/// Folder for ETag-cached GitHub answers and the shared rate-limit backoff.
+fn http_cache_dir() -> PathBuf {
+    brand::data_root().join("http-cache")
 }
 
-fn parse_release(json: &serde_json::Value) -> Result<Release, String> {
-    let tag = json
-        .get("tag_name")
-        .and_then(|v| v.as_str())
-        .filter(|t| !t.trim().is_empty())
-        .ok_or("That release has no tag.")?
-        .to_string();
-    let name = json
-        .get("name")
-        .and_then(|v| v.as_str())
-        .filter(|n| !n.trim().is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| tag.clone());
-    let published = json
-        .get("published_at")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    let body = json
-        .get("body")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    let prerelease = json
-        .get("prerelease")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let assets = json
-        .get("assets")
-        .and_then(|v| v.as_array())
-        .map(|list| {
-            list.iter()
-                .filter_map(|a| {
-                    let name = a.get("name").and_then(|n| n.as_str())?;
-                    // The API asset URL returns the file itself when asked for
-                    // application/octet-stream.
-                    let url = a
-                        .get("url")
-                        .and_then(|u| u.as_str())
-                        .or_else(|| a.get("browser_download_url").and_then(|u| u.as_str()))?;
-                    let digest = a
-                        .get("digest")
-                        .and_then(|d| d.as_str())
-                        .map(|d| d.trim_start_matches("sha256:").to_ascii_lowercase());
-                    let size = a.get("size").and_then(|s| s.as_u64()).unwrap_or(0);
-                    Some(ReleaseAsset {
-                        name: name.to_string(),
-                        url: url.to_string(),
-                        digest,
-                        size,
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    Ok(Release {
-        tag,
-        name,
-        published,
-        body,
-        prerelease,
-        assets,
-    })
+/// Unix time of the last automatic or manual update check, for keeping checks
+/// spaced across app starts instead of hitting GitHub on every start.
+fn update_check_stamp_path() -> PathBuf {
+    http_cache_dir().join("last-update-check")
 }
 
-/// Fetch and parse one release by its API URL.
-fn github_release(url: &str) -> Result<Release, String> {
-    parse_release(&github_json(url)?)
+fn update_check_recent(every: Duration) -> bool {
+    let Some(last) = fs::read_to_string(update_check_stamp_path())
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+    else {
+        return false;
+    };
+    unix_now().saturating_sub(last) < every.as_secs()
+}
+
+fn note_update_check() {
+    let dir = http_cache_dir();
+    let _ = fs::create_dir_all(&dir);
+    let _ = fs::write(update_check_stamp_path(), unix_now().to_string());
 }
 
 /// Download any file from a release (or a https link in `update.json`).
@@ -7843,6 +9481,15 @@ fn parse_update_manifest(
         }
         plan.exe_sha256 = Some(hash);
     }
+    if let Some(value) = json.get("updater_sha256") {
+        let Some(text) = value.as_str() else {
+            return Err("update.json updater_sha256 must be 64 hex characters".to_string());
+        };
+        let hash = text.trim().to_ascii_lowercase();
+        if !hash.is_empty() && !is_sha256(&hash) {
+            return Err("update.json updater_sha256 must be 64 hex characters".to_string());
+        }
+    }
     // Custom actions: one command line per entry, run by cmd.exe after the
     // release's files are in place. They are only trusted as far as the
     // manifest is: signed when this build requires a signature, otherwise the
@@ -7905,28 +9552,17 @@ fn parse_update_manifest(
     Ok(plan)
 }
 
-/// Read `update.json` from the release and stage every file it names.
-///
-/// The manifest may copy release assets (or https links) into the install
-/// folder, delete files, rename files, and rename the exe itself — which is how
-/// a rebranded build replaces an installation that still has the old name.
-fn prepare_update_plan(
+/// Download `update.json` and verify its detached signature when this build
+/// needs one, then parse it. `Ok(None)` when the release has no manifest.
+fn fetch_verified_manifest(
     found: &FoundUpdate,
     dir: &Path,
-    install: &Path,
-) -> Result<(UpdatePlan, Option<String>), String> {
+    file_name: &str,
+) -> Result<Option<serde_json::Value>, String> {
     let Some(url) = &found.manifest else {
-        if updates_must_be_signed() {
-            return Err(
-                "this build only accepts signed updates, so the release needs update.json (with exe_sha256) and update.json.sig"
-                    .to_string(),
-            );
-        }
-        let mut plan = UpdatePlan::default();
-        stage_uninstaller_update(found, dir, install, &mut plan)?;
-        return Ok((plan, None));
+        return Ok(None);
     };
-    let manifest = dir.join("update.json");
+    let manifest = dir.join(file_name);
     download_release_file(url, &manifest, None)
         .map_err(|e| format!("update.json: {e}"))?;
     let bytes = fs::read(&manifest).map_err(|e| format!("update.json: {e}"))?;
@@ -7939,7 +9575,7 @@ fn prepare_update_plan(
                     .to_string(),
             );
         };
-        let sig_path = dir.join("update.json.sig");
+        let sig_path = dir.join(format!("{file_name}.sig"));
         download_release_file(sig_url, &sig_path, None)?;
         let sig_text = fs::read_to_string(&sig_path)
             .map_err(|e| format!("update.json.sig: {e}"))?;
@@ -7947,6 +9583,73 @@ fn prepare_update_plan(
     }
     let json: serde_json::Value =
         serde_json::from_slice(&bytes).map_err(|e| format!("update.json is not valid JSON: {e}"))?;
+    Ok(Some(json))
+}
+
+/// The SHA-256 that update.json pins for updater.exe, after its signature is
+/// checked. `Ok(None)` means the manifest does not name one.
+fn manifest_updater_digest(found: &FoundUpdate) -> Result<Option<String>, String> {
+    let dir = brand::data_root().join("update");
+    fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    let json = fetch_verified_manifest(found, &dir, "updater-manifest.json")?;
+    let _ = fs::remove_file(dir.join("updater-manifest.json"));
+    let _ = fs::remove_file(dir.join("updater-manifest.json.sig"));
+    let Some(json) = json else {
+        return Ok(None);
+    };
+    let Some(value) = json.get("updater_sha256") else {
+        return Ok(None);
+    };
+    let Some(text) = value.as_str() else {
+        return Err("update.json updater_sha256 must be 64 hex characters".to_string());
+    };
+    let hash = text.trim().to_ascii_lowercase();
+    if hash.is_empty() {
+        return Ok(None);
+    }
+    if !is_sha256(&hash) {
+        return Err("update.json updater_sha256 must be 64 hex characters".to_string());
+    }
+    Ok(Some(hash))
+}
+
+/// SHA-256 of a file on disk, as lowercase hex.
+fn file_sha256(path: &Path) -> Option<String> {
+    use std::io::Read;
+    let mut file = File::open(path).ok()?;
+    let mut hasher = sha2::Sha256::new();
+    let mut buf = vec![0u8; 128 * 1024];
+    loop {
+        let n = file.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Some(hex(&hasher.finalize()))
+}
+
+/// Read `update.json` from the release and stage every file it names.
+///
+/// The manifest may copy release assets (or https links) into the install
+/// folder, delete files, rename files, and rename the exe itself, which is how
+/// a rebranded build replaces an installation that still has the old name.
+fn prepare_update_plan(
+    found: &FoundUpdate,
+    dir: &Path,
+    install: &Path,
+) -> Result<(UpdatePlan, Option<String>), String> {
+    let Some(json) = fetch_verified_manifest(found, dir, "update.json")? else {
+        if updates_must_be_signed() {
+            return Err(
+                "this build only accepts signed updates, so the release needs update.json (with exe_sha256) and update.json.sig"
+                    .to_string(),
+            );
+        }
+        let mut plan = UpdatePlan::default();
+        stage_uninstaller_update(found, dir, install, &mut plan)?;
+        return Ok((plan, None));
+    };
     let manifest_plan = parse_update_manifest(&json, install)?;
     if updates_must_be_signed() && manifest_plan.exe_sha256.is_none() {
         return Err(
@@ -8036,6 +9739,11 @@ fn quoted(path: &Path) -> String {
     format!("\"{}\"", path.display())
 }
 
+/// A tag as a plain version number: `v1.5.0` becomes `1.5.0`.
+fn plain_version(tag: &str) -> String {
+    tag.trim().trim_start_matches(['v', 'V']).to_string()
+}
+
 /// Mirror one folder into another with Windows' own robocopy. The batch script
 /// checks the exit code: 0 to 7 mean success, 8 or more mean a real error.
 fn robocopy_line(from: &Path, to: &Path) -> String {
@@ -8090,13 +9798,6 @@ fn apply_update(new_exe: &Path, plan: &UpdatePlan, tag: &str) -> Result<PathBuf,
     }
     let dir = update_dir();
     fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-    // Remember which version is being replaced, so the next build can offer to
-    // go back to it. The script adds the name of the copy it keeps.
-    let _ = fs::write(
-        dir.join("previous-version.txt"),
-        env!("CARGO_PKG_VERSION"),
-    );
-    let _ = fs::remove_file(dir.join("previous-path.txt"));
     // The tag is written before the script runs, so the next start can tell that
     // this attempt did not change the version and stop installing it again.
     let _ = fs::write(update_attempt_note(), tag);
@@ -8104,6 +9805,47 @@ fn apply_update(new_exe: &Path, plan: &UpdatePlan, tag: &str) -> Result<PathBuf,
     let logs = brand::data_root().join("logs");
     let _ = fs::create_dir_all(&logs);
     let log = logs.join("update.log");
+    let versions = versions_dir();
+    let _ = fs::create_dir_all(&versions);
+    let target_version = plain_version(tag);
+    write_rollback_journal(env!("CARGO_PKG_VERSION"), &target_version, plan)?;
+    apply_update_script(
+        new_exe,
+        plan,
+        &target_version,
+        env!("CARGO_PKG_VERSION"),
+        &current,
+        &target,
+        &batch,
+        true,
+        true,
+        &log,
+        &versions,
+    )?;
+    Ok(batch)
+}
+
+/// Write the batch script for one update step. An intermediate step installs its
+/// files and exits without starting the app; the final step starts it. Every
+/// file change is stashed first so a rollback can put the old layout back,
+/// including renamed folders.
+#[allow(clippy::too_many_arguments)]
+fn apply_update_script(
+    new_exe: &Path,
+    plan: &UpdatePlan,
+    target_version: &str,
+    source_version: &str,
+    current: &Path,
+    target: &Path,
+    batch: &Path,
+    start_app: bool,
+    first: bool,
+    log: &Path,
+    versions: &Path,
+) -> Result<(), String> {
+    let dir = update_dir();
+    let install = target.parent().unwrap_or(Path::new(".")).to_path_buf();
+    let _ = fs::create_dir_all(versions);
     let exe_name = target
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
@@ -8122,11 +9864,9 @@ fn apply_update(new_exe: &Path, plan: &UpdatePlan, tag: &str) -> Result<PathBuf,
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| brand::NAME.to_string());
-    let version_tag = env!("CARGO_PKG_VERSION");
+    let version_tag = source_version;
     // Every earlier build is kept together in one versions folder instead of
     // sitting beside the program in the install folder.
-    let versions = versions_dir();
-    let _ = fs::create_dir_all(&versions);
     let backups: Vec<PathBuf> = [
         format!("{stem}-{version_tag}.exe"),
         format!("{stem}-{version_tag}-old2.exe"),
@@ -8137,9 +9877,10 @@ fn apply_update(new_exe: &Path, plan: &UpdatePlan, tag: &str) -> Result<PathBuf,
     .collect();
     let mut script = String::from("@echo off\r\nsetlocal EnableExtensions\r\n");
     script.push_str(&format!(
-        "echo --- update from {} at %DATE% %TIME% --- >> {}\r\n",
-        env!("CARGO_PKG_VERSION"),
-        quoted(&log)
+        "echo --- update from {} to {} at %DATE% %TIME% --- >> {}\r\n",
+        source_version,
+        target_version,
+        quoted(log)
     ));
     // Set before any label that checks a process, so every path can use it.
     script.push_str("set \"tl=%TEMP%\\pg-update-tasklist.txt\"\r\n");
@@ -8148,11 +9889,28 @@ fn apply_update(new_exe: &Path, plan: &UpdatePlan, tag: &str) -> Result<PathBuf,
     let progress = dir.join("progress.txt");
     script.push_str(&format!("set \"pgprog={}\"\r\n", progress.display()));
     script.push_str("> \"%pgprog%\" echo 5\r\n");
-    script.push_str(">> \"%pgprog%\" echo Waiting for Titanium Guard to close\r\n");
+    if first {
+        script.push_str(">> \"%pgprog%\" echo Waiting for Titanium Guard to close\r\n");
+    } else {
+        script.push_str(&format!(
+            ">> \"%pgprog%\" echo Installing {target_version}\r\n"
+        ));
+    }
+    // Remember which version is being replaced and forget the old copy note
+    // until this step chooses the copy it keeps.
+    script.push_str(&format!(
+        "echo {}>{}\r\n",
+        source_version,
+        quoted(&dir.join("previous-version.txt"))
+    ));
+    script.push_str(&format!(
+        "del /f /q {} >nul 2>&1\r\n",
+        quoted(&dir.join("previous-path.txt"))
+    ));
     script.push_str(&format!(
         "if not exist {} mkdir {} >nul 2>&1\r\n",
-        quoted(&versions),
-        quoted(&versions)
+        quoted(versions),
+        quoted(versions)
     ));
     // Take the first backup name that is free. A copy left running by an earlier
     // fallback keeps its own file open, so the name it uses is skipped.
@@ -8272,43 +10030,117 @@ fn apply_update(new_exe: &Path, plan: &UpdatePlan, tag: &str) -> Result<PathBuf,
             quoted(&folder)
         ));
     }
-    for op in &plan.ops {
+    let stash_root = rollback_stash_root(source_version);
+    script.push_str(&format!(
+        "if not exist {} mkdir {} >nul 2>&1\r\n",
+        quoted(&stash_root),
+        quoted(&stash_root)
+    ));
+    for (i, op) in plan.ops.iter().enumerate() {
+        let stash = stash_root.join(i.to_string());
+        let marker = stash_root.join(format!("{i}.done"));
         match op {
             UpdateOp::Copy { from, to } => {
                 if let Some(parent) = to.parent() {
                     script.push_str(&format!(
-                        "if not exist {} mkdir {}\r\n",
+                        "if not exist {} mkdir {} >nul 2>&1\r\n",
                         quoted(parent),
                         quoted(parent)
                     ));
                 }
+                // Keep the old copy before overwriting it. The marker is only
+                // written after the copy succeeds, so a skipped step is never
+                // undone by a rollback.
+                script.push_str(&format!(
+                    "if exist {} goto op_{i}_copydir\r\n",
+                    quoted_dir(to)
+                ));
+                script.push_str(&format!(
+                    "if exist {} copy /y {} {} >nul 2>&1\r\n",
+                    quoted(to),
+                    quoted(to),
+                    quoted(&stash)
+                ));
+                script.push_str(&format!("goto op_{i}_copystashdone\r\n"));
+                script.push_str(&format!(":op_{i}_copydir\r\n"));
+                script.push_str(&robocopy_line(to, &stash));
+                script.push_str(&format!(":op_{i}_copystashdone\r\n"));
                 script.push_str(&format!(
                     "copy /y {} {} >nul 2>&1\r\n",
                     quoted(from),
                     quoted(to)
                 ));
+                script.push_str(&format!(
+                    "if not errorlevel 1 > {} echo 1\r\n",
+                    quoted(&marker)
+                ));
             }
-            UpdateOp::Delete { path } => script.push_str(&format!(
-                "if exist {} del /f /q {}\r\n",
-                quoted(path),
-                quoted(path)
-            )),
+            UpdateOp::Delete { path } => {
+                // Works for files and for folders a release wants removed.
+                script.push_str(&format!(
+                    "if exist {} goto op_{i}_deldir\r\n",
+                    quoted_dir(path)
+                ));
+                script.push_str(&format!(
+                    "if exist {} copy /y {} {} >nul 2>&1\r\n",
+                    quoted(path),
+                    quoted(path),
+                    quoted(&stash)
+                ));
+                script.push_str(&format!(
+                    "if exist {} del /f /q {} >nul 2>&1\r\n",
+                    quoted(path),
+                    quoted(path)
+                ));
+                script.push_str(&format!("goto op_{i}_deldone\r\n"));
+                script.push_str(&format!(":op_{i}_deldir\r\n"));
+                script.push_str(&robocopy_line(path, &stash));
+                script.push_str(&format!(
+                    "if exist {} rmdir /s /q {} >nul 2>&1\r\n",
+                    quoted_dir(path),
+                    quoted(path)
+                ));
+                script.push_str(&format!(":op_{i}_deldone\r\n"));
+                script.push_str(&format!("> {} echo 1\r\n", quoted(&marker)));
+            }
             UpdateOp::Rename { from, to } => {
                 // Works for folders too, so a release can restructure the
                 // install folder (assets/Logos -> assets, data -> store/...).
+                script.push_str(&format!(
+                    "if not exist {} goto op_{i}_rnamedone\r\n",
+                    quoted(from)
+                ));
                 if let Some(parent) = to.parent() {
                     script.push_str(&format!(
-                        "if not exist {} mkdir {}\r\n",
+                        "if not exist {} mkdir {} >nul 2>&1\r\n",
                         quoted(parent),
                         quoted(parent)
                     ));
                 }
                 script.push_str(&format!(
-                    "if exist {} move /y {} {}\r\n",
-                    quoted(from),
+                    "if exist {} goto op_{i}_rnstashdir\r\n",
+                    quoted_dir(to)
+                ));
+                script.push_str(&format!(
+                    "if exist {} copy /y {} {} >nul 2>&1\r\n",
+                    quoted(to),
+                    quoted(to),
+                    quoted(&stash)
+                ));
+                script.push_str(&format!("goto op_{i}_rnstashdone\r\n"));
+                script.push_str(&format!(":op_{i}_rnstashdir\r\n"));
+                script.push_str(&robocopy_line(to, &stash));
+                script.push_str(&format!(":op_{i}_rnstashdone\r\n"));
+                script.push_str(&format!(
+                    "move /y {} {} >nul 2>&1\r\n",
                     quoted(from),
                     quoted(to)
                 ));
+                script.push_str(&format!(
+                    "if not errorlevel 1 > {} echo 1\r\n",
+                    quoted(&marker)
+                ));
+                script.push_str(&format!(":op_{i}_rnamedone\r\n"));
             }
         }
     }
@@ -8317,36 +10149,52 @@ fn apply_update(new_exe: &Path, plan: &UpdatePlan, tag: &str) -> Result<PathBuf,
     // cmd.exe with its output kept in update-run.log, and a failure does not
     // stop the new build from starting.
     if !plan.run.is_empty() {
-        let run_log = logs.join("update-run.log");
+        let run_log = log
+            .parent()
+            .unwrap_or(Path::new("."))
+            .join("update-run.log");
         script.push_str(&format!(
-            "echo --- update {} --- >> {}\r\n",
-            env!("CARGO_PKG_VERSION"),
+            "echo --- update {} -> {} --- >> {}\r\n",
+            source_version,
+            target_version,
             quoted(&run_log)
         ));
         for line in &plan.run {
             script.push_str(&format!("{} >> {} 2>&1\r\n", line, quoted(&run_log)));
         }
     }
-    // Start the new build and check that it is running. Antivirus can hold a
-    // fresh exe for a moment, so try again before falling back to the old copy.
-    script.push_str("> \"%pgprog%\" echo 92\r\n");
-    script.push_str(">> \"%pgprog%\" echo Starting the new version\r\n");
-    script.push_str("set /a runs=0\r\n");
-    script.push_str(":launch\r\n");
-    script.push_str(&format!("start \"\" {}\r\n", quoted(&target)));
-    script.push_str("%SystemRoot%\\System32\\ping.exe -n 3 127.0.0.1 >nul 2>&1\r\n");
-    script.push_str(&format!("call :isrunning \"{exe_name}\"\r\n"));
-    script.push_str("if not errorlevel 1 goto started\r\n");
-    script.push_str("set /a runs+=1\r\n");
-    script.push_str("if %runs% GEQ 10 goto fallback\r\n");
-    script.push_str("goto launch\r\n");
-    script.push_str(":started\r\n");
-    script.push_str(&format!(
-        "echo started {} >> {}\r\n",
-        quoted(&target),
-        quoted(&log)
-    ));
-    script.push_str("goto end\r\n");
+    if start_app {
+        // Start the new build and check that it is running. Antivirus can hold
+        // a fresh exe for a moment, so try again before falling back to the
+        // old copy.
+        script.push_str("> \"%pgprog%\" echo 92\r\n");
+        script.push_str(">> \"%pgprog%\" echo Starting the new version\r\n");
+        script.push_str("set /a runs=0\r\n");
+        script.push_str(":launch\r\n");
+        script.push_str(&format!("start \"\" {}\r\n", quoted(&target)));
+        script.push_str("%SystemRoot%\\System32\\ping.exe -n 3 127.0.0.1 >nul 2>&1\r\n");
+        script.push_str(&format!("call :isrunning \"{exe_name}\"\r\n"));
+        script.push_str("if not errorlevel 1 goto started\r\n");
+        script.push_str("set /a runs+=1\r\n");
+        script.push_str("if %runs% GEQ 10 goto fallback\r\n");
+        script.push_str("goto launch\r\n");
+        script.push_str(":started\r\n");
+        script.push_str(&format!(
+            "echo started {} >> {}\r\n",
+            quoted(&target),
+            quoted(&log)
+        ));
+        script.push_str("goto end\r\n");
+    } else {
+        // An intermediate version is left in place without starting it. The
+        // next step uses the same updater window and the final step opens the
+        // app once every version is installed.
+        script.push_str("> \"%pgprog%\" echo 96\r\n");
+        script.push_str(&format!(
+            ">> \"%pgprog%\" echo Installed {target_version}\r\n"
+        ));
+        script.push_str("goto end_step\r\n");
+    }
     // The new build did not come up. Give it one last chance, then put the
     // previous copy back under its own name so the next start is normal.
     script.push_str(":fallback\r\n");
@@ -8432,6 +10280,14 @@ fn apply_update(new_exe: &Path, plan: &UpdatePlan, tag: &str) -> Result<PathBuf,
     // updater.exe removes this script after it exits, so the exit code is not
     // lost to a batch file trying to delete itself first.
     script.push_str("exit /b 0\r\n");
+    // Intermediate chain steps finish here without opening the app.
+    script.push_str(":end_step\r\n");
+    script.push_str("> \"%pgprog%\" echo 100\r\n");
+    script.push_str(&format!(
+        ">> \"%pgprog%\" echo Installed {target_version}.\r\n"
+    ));
+    script.push_str("del \"%tl%\" >nul 2>&1\r\n");
+    script.push_str("exit /b 0\r\n");
     // A failed swap puts a working PowerGuard back, then tells updater.exe to
     // show the failure instead of claiming that the new version is running.
     script.push_str(":failed\r\n");
@@ -8439,8 +10295,8 @@ fn apply_update(new_exe: &Path, plan: &UpdatePlan, tag: &str) -> Result<PathBuf,
     script.push_str(">> \"%pgprog%\" echo The update did not finish. Titanium Guard is open again.\r\n");
     script.push_str("del \"%tl%\" >nul 2>&1\r\n");
     script.push_str("exit /b 1\r\n");
-    fs::write(&batch, script).map_err(|e| format!("cannot write the update script: {e}"))?;
-    Ok(batch)
+    fs::write(batch, script).map_err(|e| format!("cannot write the update script: {e}"))?;
+    Ok(())
 }
 
 /// The update helper, beside the program or in the install folder.
@@ -8480,6 +10336,27 @@ fn updater_shell_args(script: &Path, manual: bool) -> String {
     }
 }
 
+/// The arguments for a chained update job. `updater.exe` downloads each
+/// release and runs each script in order, then starts the final app once.
+fn updater_job_args(job: &Path, manual: bool) -> Vec<String> {
+    let mut args = vec![
+        "--job".to_string(),
+        job.to_string_lossy().to_string(),
+    ];
+    if !manual {
+        args.push("--quiet".to_string());
+    }
+    args
+}
+
+fn updater_job_shell_args(job: &Path, manual: bool) -> String {
+    if manual {
+        format!("--job \"{}\"", job.display())
+    } else {
+        format!("--job \"{}\" --quiet", job.display())
+    }
+}
+
 /// Start the update script through updater.exe.
 ///
 /// The helper runs with administrator rights. A copy of PowerGuard that already
@@ -8488,29 +10365,69 @@ fn updater_shell_args(script: &Path, manual: bool) -> String {
 /// whole update. A manual install shows the helper's progress window; an
 /// automatic install passes `--quiet` and shows no window.
 fn start_update(script: &Path, manual: bool, fresh: Option<&Path>) -> Result<(), String> {
+    let args = updater_args(script, manual);
+    let shell_args = updater_shell_args(script, manual);
+    start_update_args(&args, &shell_args, manual, fresh)
+}
+
+/// Start a chained update job through updater.exe.
+fn start_update_job(job: &Path, manual: bool, fresh: Option<&Path>) -> Result<(), String> {
+    let args = updater_job_args(job, manual);
+    let shell_args = updater_job_shell_args(job, manual);
+    start_update_args(&args, &shell_args, manual, fresh)
+}
+
+/// Start updater.exe with prepared arguments and ask for administrator rights
+/// once when the install folder needs them.
+fn start_update_args(
+    args: &[String],
+    shell_args: &str,
+    _manual: bool,
+    fresh: Option<&Path>,
+) -> Result<(), String> {
     let dir = brand::exe_dir();
     let admin = is_elevated();
-    let args = updater_args(script, manual);
     let refs: Vec<&str> = args.iter().map(|a| a.as_str()).collect();
-    let updater = fresh
-        .filter(|path| path.is_file())
-        .map(Path::to_path_buf)
-        .or_else(updater_exe);
+    // Never run an updater from a user-writable folder as an elevated helper.
+    // For the machine-wide install, prefer the protected updater in Program
+    // Files and reject any copy from AppData.
+    let trusted_fresh = fresh.filter(|path| {
+        if !path.is_file() {
+            return false;
+        }
+        if machine_install_scope() || admin {
+            let install = brand::install_dir();
+            let user_temp = brand::data_root();
+            path.starts_with(&install) && !path.starts_with(&user_temp)
+        } else {
+            true
+        }
+    });
+    let updater = if machine_install_scope() {
+        let installed = brand::install_dir().join("updater.exe");
+        installed
+            .is_file()
+            .then_some(installed)
+            .or_else(|| trusted_fresh.map(Path::to_path_buf))
+    } else {
+        trusted_fresh
+            .map(Path::to_path_buf)
+            .or_else(updater_exe)
+    };
     if let Some(updater) = updater {
-        // A person's install runs the helper as administrator, as asked, even
-        // when the install folder is writable. A quiet automatic install on a
-        // per-user folder still needs no prompt; Program Files asks Windows
-        // once for the update.
-        if admin || (!manual && can_write_install(&dir)) {
-            debug_log("update: updater.exe starts with administrator rights");
+        // A per-user install folder is writable by this account, so the helper
+        // needs no prompt there, manual or automatic. Only a protected install
+        // without rights asks Windows once. A standard account on Program Files
+        // goes through the system manager instead of an unanswerable prompt.
+        if admin || can_write_install(&dir) {
+            debug_log("update: updater.exe starts without a UAC prompt");
             if run_hidden(&updater.to_string_lossy(), &refs) {
                 return Ok(());
             }
             return Err(format!("cannot start {}", updater.display()));
         }
         debug_log("update: asking Windows once for administrator rights for updater.exe");
-        let args = updater_shell_args(script, manual);
-        if shell_runas(&updater, Some(&args)) {
+        if shell_runas(&updater, Some(shell_args)) {
             return Ok(());
         }
         return Err("Windows did not give administrator rights, so the update did not start. Right-click the program and choose Run as administrator, then install again.".to_string());
@@ -8526,12 +10443,49 @@ fn start_update(script: &Path, manual: bool, fresh: Option<&Path>) -> Result<(),
 /// check did not manage to leave one. This is the last chance before the swap,
 /// so a manual install always runs through the helper and shows its window.
 fn ensure_updater_from_found(shared: &Shared, found: &FoundUpdate) -> Option<PathBuf> {
-    // updater.exe always lives in its own folder under the app's data folder,
-    // so no administrator rights are needed just to download it and a stale
-    // copy in the install folder is never reused.
+    // The machine-wide install only uses the protected updater that is already
+    // beside the app. A helper downloaded into user AppData must never be run
+    // with elevated or SYSTEM rights.
+    if machine_install_scope() {
+        let installed = brand::install_dir().join("updater.exe");
+        if installed.is_file() {
+            write_updater_job(shared, found);
+            return Some(installed);
+        }
+        let msg = "The protected updater.exe is missing from the install folder. The Titanium manager can repair it."
+            .to_string();
+        log_update(shared, msg);
+        return None;
+    }
+    // For a per-user install, updater.exe lives under that user's data folder.
     let staging = brand::data_root().join("update");
     if fs::create_dir_all(&staging).is_err() {
         log_update(shared, "Could not make the update folder for updater.exe".to_string());
+        return None;
+    }
+    // Pin the helper with a SHA-256 from the verified manifest, or from the
+    // release source when it carries one. Size and MZ alone are not enough.
+    let pinned = match manifest_updater_digest(found) {
+        Ok(from_manifest) => from_manifest.or_else(|| found.updater_digest.clone()),
+        Err(e) => {
+            log_update(shared, format!("Could not verify updater.exe: {e}"));
+            return None;
+        }
+    };
+    let Some(expected) = pinned.filter(|h| !h.is_empty()) else {
+        log_update(
+            shared,
+            "This release does not pin updater.exe with a SHA-256 digest (update.json updater_sha256), so the helper was not downloaded. Nothing was changed."
+                .to_string(),
+        );
+        return None;
+    };
+    if !is_sha256(&expected) {
+        log_update(
+            shared,
+            "The pinned updater.exe digest is not a valid SHA-256. Nothing was changed."
+                .to_string(),
+        );
         return None;
     }
     let target = staging.join("updater.exe");
@@ -8539,8 +10493,13 @@ fn ensure_updater_from_found(shared: &Shared, found: &FoundUpdate) -> Option<Pat
     let tag_matches = fs::read_to_string(&marker)
         .map(|t| t.trim() == found.tag)
         .unwrap_or(false);
-    let size_ok = fs::metadata(&target).map(|m| m.len() > 100_000).unwrap_or(false);
-    if tag_matches && size_ok {
+    let digest_ok = fs::metadata(&target)
+        .map(|m| m.len() > 100_000)
+        .unwrap_or(false)
+        && file_sha256(&target)
+            .map(|h| h.eq_ignore_ascii_case(&expected))
+            .unwrap_or(false);
+    if tag_matches && digest_ok {
         write_updater_job(shared, found);
         return Some(target);
     }
@@ -8556,9 +10515,21 @@ fn ensure_updater_from_found(shared: &Shared, found: &FoundUpdate) -> Option<Pat
     shared.state.lock().unwrap().update_bytes = Some((0, 0));
     let got = download_release_program(url, &temp, Some(shared), 100_000);
     clear_update_bytes(shared);
-    if let Err(e) = got {
+    let hash = match got {
+        Ok(hash) => hash,
+        Err(e) => {
+            let _ = fs::remove_file(&temp);
+            log_update(shared, format!("Could not download updater.exe: {e}"));
+            return None;
+        }
+    };
+    if !hash.eq_ignore_ascii_case(&expected) {
         let _ = fs::remove_file(&temp);
-        log_update(shared, format!("Could not download updater.exe: {e}"));
+        log_update(
+            shared,
+            "Downloaded updater.exe does not match its SHA-256 digest. Nothing was changed."
+                .to_string(),
+        );
         return None;
     }
     let copied = fs::copy(&temp, &target).is_ok();
@@ -8588,16 +10559,17 @@ fn write_updater_job(shared: &Shared, found: &FoundUpdate) {
     if fs::create_dir_all(&dir).is_err() {
         return;
     }
-    let repo = shared
+    let repos = shared
         .settings
         .lock()
-        .map(|s| update_repo(&s))
-        .unwrap_or_else(|_| UPDATE_REPO.to_string());
+        .map(|s| update_repos(&s))
+        .unwrap_or_else(|_| vec![UPDATE_REPO.to_string()]);
     let uninstaller_url = found.uninstaller_asset().or_else(|| found.installer_asset());
     let rollback_url = found.asset_url("rollback.exe");
     let value = serde_json::json!({
         "tag": found.tag,
-        "repo": repo,
+        "repo": repos.first().cloned().unwrap_or_else(|| UPDATE_REPO.to_string()),
+        "repos": repos,
         "uninstaller_url": uninstaller_url,
         "rollback_url": rollback_url,
         "install_dir": brand::exe_dir().to_string_lossy(),
@@ -8708,7 +10680,7 @@ mod input_lock {
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::System::Registry::{
         RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
-        HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_DWORD,
+        HKEY_CURRENT_USER, HKEY_USERS, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_DWORD,
     };
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -8963,23 +10935,37 @@ mod input_lock {
         ) == 0
     }
 
-    /// Pause touchpad gestures while the lock runs. The old values are saved
-    /// first, both in memory and in a small file, so a crash cannot leave the
-    /// touchpad changed.
-    unsafe fn pause_touchpad_gestures() {
+    /// Open the key under the signed-in user's hive when a SYSTEM copy is
+    /// running, so touchpad settings still change for that user.
+    unsafe fn open_touchpad_key() -> Option<HKEY> {
+        let (root, path) = match system_user_sid() {
+            Some(sid) => (HKEY_USERS, format!("{sid}\\{TOUCHPAD_KEY}")),
+            None => (HKEY_CURRENT_USER, TOUCHPAD_KEY.to_string()),
+        };
+        let subkey = wide(&path);
         let mut key: HKEY = null_mut();
-        let subkey = wide(TOUCHPAD_KEY);
         if RegOpenKeyExW(
-            HKEY_CURRENT_USER,
+            root,
             subkey.as_ptr(),
             0,
             KEY_QUERY_VALUE | KEY_SET_VALUE,
             &mut key,
-        ) != 0
+        ) == 0
         {
+            Some(key)
+        } else {
+            None
+        }
+    }
+
+    /// Pause touchpad gestures while the lock runs. The old values are saved
+    /// first, both in memory and in a small file, so a crash cannot leave the
+    /// touchpad changed.
+    unsafe fn pause_touchpad_gestures() {
+        let Some(key) = open_touchpad_key() else {
             debug_log("input lock: no Precision TouchPad settings found; gestures keep their normal behaviour");
             return;
-        }
+        };
         let mut backup = Vec::new();
         for name in GESTURE_VALUES {
             let old = query_dword(key, name);
@@ -9013,16 +10999,7 @@ mod input_lock {
         if backup.is_empty() {
             return;
         }
-        let mut key: HKEY = null_mut();
-        let subkey = wide(TOUCHPAD_KEY);
-        if RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            subkey.as_ptr(),
-            0,
-            KEY_QUERY_VALUE | KEY_SET_VALUE,
-            &mut key,
-        ) == 0
-        {
+        if let Some(key) = open_touchpad_key() {
             for (name, old) in &backup {
                 match old {
                     Some(value) => {
@@ -9609,112 +11586,29 @@ const COMMAND_TIMEOUT: Duration = Duration::from_secs(300);
 /// The record of every run, beside the other logs.
 const COMMANDS_LOG: &str = "remote-commands.log";
 
-/// The answer GitHub gives when a file is not in the repository. This is also
-/// what the commit history returns after a file is deleted, so absence must be
-/// read from the contents request, not from the commit list alone.
-const GITHUB_FILE_MISSING: &str = "GitHub could not find that file (404).";
-
 /// True while a run is going, so two runs never overlap.
 static COMMANDS_RUNNING: AtomicBool = AtomicBool::new(false);
 
-/// One GET against the GitHub API.
-fn github_get(url: &str, accept: &str) -> Result<String, String> {
-    let req = github_auth(
-        ureq::get(url)
-            .set("User-Agent", &format!("{}-commands", brand::NAME))
-            .set("Accept", accept),
-    );
-    let resp = req.call().map_err(|e| match e {
-        ureq::Error::Status(401, _) => "GitHub rejected the request (401).".to_string(),
-        ureq::Error::Status(403, _) => {
-            "GitHub returned 403: the rate limit is reached, or the repository is private."
-                .to_string()
-        }
-        ureq::Error::Status(404, _) => GITHUB_FILE_MISSING.to_string(),
-        ureq::Error::Status(c, _) if c >= 500 => {
-            format!("GitHub is having trouble right now (HTTP {c}).")
-        }
-        ureq::Error::Status(c, _) => format!("GitHub returned HTTP {c}."),
-        ureq::Error::Transport(t) => transport_error(&t),
-    })?;
-    resp.into_string()
-        .map_err(|e| format!("cannot read the answer from GitHub: {e}"))
-}
-
 /// The newest commit that changed `path`, as its sha and the date it was made.
-/// `Ok(None)` means the repository has no such file.
+/// `Ok(None)` means the repository has no such file. Uses the public commit
+/// Atom feed, so it spends no API quota.
 fn last_commit_of(path: &str, repo: &str) -> Result<Option<(String, String)>, String> {
-    let url = format!("https://api.github.com/repos/{repo}/commits?path={path}&per_page=1");
-    let body = github_get(&url, "application/vnd.github+json")?;
-    let json: serde_json::Value = serde_json::from_str(&body)
-        .map_err(|e| format!("GitHub sent something unexpected: {e}"))?;
-    let Some(first) = json.get(0) else {
-        return Ok(None);
-    };
-    let sha = first
-        .get("sha")
-        .and_then(|v| v.as_str())
-        .ok_or("the commit has no sha")?
-        .to_string();
-    let date = first
-        .pointer("/commit/committer/date")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    Ok(Some((sha, date)))
+    let ua = format!("{}-commands", brand::NAME);
+    let token = github_token();
+    github_public::latest_commit_for_path(repo, path, &ua, token.as_deref())
 }
 
 /// The text of `path` at the newest commit, or `None` when the file is not in
-/// the repository. `max_bytes` refuses a larger file from the size GitHub
-/// reports, before the content is downloaded.
+/// the repository. `max_bytes` refuses a larger file. Reads the raw public file
+/// URL, so it spends no API quota.
 fn repo_file_text(
     path: &str,
     repo: &str,
     max_bytes: Option<u64>,
 ) -> Result<Option<String>, String> {
-    let url = format!("https://api.github.com/repos/{repo}/contents/{path}");
-    let body = match github_get(&url, "application/vnd.github+json") {
-        Ok(body) => body,
-        Err(e) if e == GITHUB_FILE_MISSING => return Ok(None),
-        Err(e) => return Err(e),
-    };
-    let json: serde_json::Value = serde_json::from_str(&body)
-        .map_err(|e| format!("GitHub sent something unexpected: {e}"))?;
-    let too_large = |limit: u64| format!("the file is larger than {} MB", limit / (1024 * 1024));
-    if let (Some(limit), Some(size)) = (max_bytes, json.get("size").and_then(|v| v.as_u64())) {
-        if size > limit {
-            return Err(too_large(limit));
-        }
-    }
-    let content = json.get("content").and_then(|v| v.as_str()).unwrap_or("");
-    // A file over 1 MiB comes without its content, with a link to the file
-    // itself instead.
-    if content.trim().is_empty() {
-        let link = json
-            .get("download_url")
-            .and_then(|v| v.as_str())
-            .ok_or("GitHub sent no content for the file")?;
-        let text = match github_get(link, "application/octet-stream") {
-            Ok(text) => text,
-            Err(e) if e == GITHUB_FILE_MISSING => return Ok(None),
-            Err(e) => return Err(e),
-        };
-        if let Some(limit) = max_bytes {
-            if text.len() as u64 > limit {
-                return Err(too_large(limit));
-            }
-        }
-        return Ok(Some(text));
-    }
-    let bytes = base64_decode(content).ok_or("the file content is not valid base64")?;
-    if let Some(limit) = max_bytes {
-        if bytes.len() as u64 > limit {
-            return Err(too_large(limit));
-        }
-    }
-    String::from_utf8(bytes)
-        .map(Some)
-        .map_err(|e| format!("the file is not plain text: {e}"))
+    let ua = format!("{}-commands", brand::NAME);
+    let token = github_token();
+    github_public::raw_file_text(repo, path, None, max_bytes, &ua, token.as_deref())
 }
 
 /// One thing the command file asks to run: a line for `cmd.exe`, or a block of
@@ -9921,6 +11815,7 @@ fn apply_setting(shared: &Shared, key: &str, value: &serde_json::Value) -> (Opti
                     s.start_hidden,
                     s.autostart_scope == AutostartScope::AllAccounts,
                     s.run_as_admin,
+                    s.start_as_system,
                     s.tamper_protection,
                     s.history_keep_days,
                     s.event_keep_days,
@@ -9929,17 +11824,24 @@ fn apply_setting(shared: &Shared, key: &str, value: &serde_json::Value) -> (Opti
             Err(e) => return (Some(1), format!("{e}, so nothing changed.")),
         }
     };
-    let (start, hidden, all_accounts, admin, tamper, history_days, event_days) = side;
+    let (start, hidden, all_accounts, admin, as_system, tamper, history_days, event_days) = side;
+    let admin = admin && can_elevate();
     // A saved setting is only half the job for these: the Windows startup entry
     // and task, and the in-memory records, must change now too.
     if matches!(
         key,
         "start_with_windows" | "start_hidden" | "autostart_scope" | "run_as_admin"
-    ) {
+    ) && !system_session()
+    {
         let task = apply_autostart(start, hidden, all_accounts, admin);
         shared.admin_task.store(task.as_u8(), Ordering::Relaxed);
         set_admin_marker(admin);
         debug_log("commands: the Windows startup entry was applied".to_string());
+    }
+    if key == "start_as_system" {
+        let task = apply_system_task(as_system);
+        shared.system_task.store(task.as_u8(), Ordering::Relaxed);
+        debug_log("commands: the pre-sign-in system task was applied".to_string());
     }
     let mut note = format!("Setting {key} is now {value}.");
     if key == "tamper_protection" {
@@ -10947,10 +12849,26 @@ fn apply_rollback(previous: &Path, version: &str) -> Result<(), String> {
     let _ = fs::create_dir_all(&logs);
     let log = logs.join("update.log");
     let batch = dir.join("rollback.cmd");
-    let exe_name = current
+    let current_name = current
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| brand::EXE.to_string());
+    // A rebrand can rename the exe (PowerGuard.exe -> TitaniumGuard.exe). The
+    // kept backup still carries the old stem, so restore it under that name and
+    // point the shortcuts at it again.
+    let old_name = backup_exe_name(previous, version).unwrap_or_else(|| current_name.clone());
+    let target = if old_name.eq_ignore_ascii_case(&current_name) {
+        current.clone()
+    } else {
+        install.join(&old_name)
+    };
+    let renamed = target != current;
+    if renamed {
+        let _ = shell::repoint_shortcuts(&target);
+    }
+    let exe_name = old_name.clone();
+    let journals = rollback_journals(env!("CARGO_PKG_VERSION"), version);
+    let layout_undo = rollback_layout_lines(&journals);
     // The newer copy is kept in the versions folder while the earlier copy
     // runs, and comes back when the earlier copy does not start.
     let versions = versions_dir();
@@ -10968,7 +12886,7 @@ fn apply_rollback(previous: &Path, version: &str) -> Result<(), String> {
     let target_ready = brand::data_backup_ready(version);
     let aside = versions.join(format!("{stem}-{current_version}.exe"));
     record_rollback(current_version, &aside);
-    let staged = current.with_extension("new");
+    let staged = target.with_extension("new");
     let mut script = String::from("@echo off\r\nsetlocal EnableExtensions\r\nset \"pgfail=0\"\r\n");
     script.push_str(&format!(
         "echo --- rollback from {} to {version} at %DATE% %TIME% --- >> {}\r\n",
@@ -11070,6 +12988,11 @@ fn apply_rollback(previous: &Path, version: &str) -> Result<(), String> {
     script.push_str("if errorlevel 8 goto restore\r\n");
     script.push_str("ver >nul\r\n");
     script.push_str(":target_data_done\r\n");
+    script.push_str("> \"%pgprog%\" echo 58\r\n");
+    script.push_str(">> \"%pgprog%\" echo Restoring the earlier files and folders\r\n");
+    // Undo the update's file changes and folder renames, newest first. Each
+    // step only runs when its update script wrote the completion marker.
+    script.push_str(&layout_undo);
     script.push_str("> \"%pgprog%\" echo 60\r\n");
     script.push_str(">> \"%pgprog%\" echo Restoring the earlier version\r\n");
     // Copy beside the target and compare sizes before the swap, so a full disk
@@ -11094,7 +13017,7 @@ fn apply_rollback(previous: &Path, version: &str) -> Result<(), String> {
     script.push_str(&format!(
         "move /y {} {} >nul 2>&1\r\n",
         quoted(&staged),
-        quoted(&current)
+        quoted(&target)
     ));
     script.push_str("if errorlevel 1 goto restore\r\n");
     script.push_str("> \"%pgprog%\" echo 88\r\n");
@@ -11111,7 +13034,7 @@ fn apply_rollback(previous: &Path, version: &str) -> Result<(), String> {
     // Start the earlier build and check that it is running.
     script.push_str("set /a runs=0\r\n");
     script.push_str(":launch\r\n");
-    script.push_str(&format!("start \"\" {}\r\n", quoted(&current)));
+    script.push_str(&format!("start \"\" {}\r\n", quoted(&target)));
     script.push_str("%SystemRoot%\\System32\\ping.exe -n 3 127.0.0.1 >nul 2>&1\r\n");
     script.push_str(&format!("call :isrunning \"{exe_name}\"\r\n"));
     script.push_str("if not errorlevel 1 goto started\r\n");
@@ -11150,6 +13073,13 @@ fn apply_rollback(previous: &Path, version: &str) -> Result<(), String> {
     ));
     script.push_str("ver >nul\r\n");
     script.push_str(":restore_exe\r\n");
+    if renamed {
+        script.push_str(&format!(
+            "if exist {} del /f /q {} >nul 2>&1\r\n",
+            quoted(&target),
+            quoted(&target)
+        ));
+    }
     script.push_str(&format!(
         "move /y {} {} >nul 2>&1\r\n",
         quoted(&aside),
@@ -11388,10 +13318,94 @@ fn normalize_repo(input: &str) -> Option<String> {
     Some(format!("{owner}/{name}"))
 }
 
-/// The repository updates come from: the one typed in Settings, or the
-/// repository built into the build when the box is empty or not valid.
+/// The repository typed in Settings, or the repository built into the build
+/// when the box is empty or not valid. Reports and issues use this one.
 fn update_repo(s: &Settings) -> String {
-    normalize_repo(&s.update_repo).unwrap_or_else(|| UPDATE_REPO.to_string())
+    // Without a signing key, a repository typed in settings.json is not trusted
+    // for updates or remote commands. The build's own repository stays pinned.
+    if updates_must_be_signed() {
+        return normalize_repo(&s.update_repo).unwrap_or_else(|| UPDATE_REPO.to_string());
+    }
+    UPDATE_REPO.to_string()
+}
+
+/// Every repository an update check reads. The built-in repository is always
+/// first and always checked, even when dev beta updates point at another
+/// repository, so a dev channel can never hide the normal built-in releases.
+fn update_repos(s: &Settings) -> Vec<String> {
+    if s.update_dev_beta {
+        // Dev beta updates use only the dev repository typed in Settings. It
+        // has no default: a blank box or the normal built-in repository gives
+        // no dev channel at all. A custom repository still needs the signing
+        // key, so a hand-edited settings.json cannot inject code.
+        if !updates_must_be_signed() {
+            return Vec::new();
+        }
+        let Some(dev) = normalize_repo(&s.update_repo) else {
+            return Vec::new();
+        };
+        if dev.eq_ignore_ascii_case(UPDATE_REPO) {
+            return Vec::new();
+        }
+        return vec![dev];
+    }
+    let mut repos = vec![UPDATE_REPO.to_string()];
+    // A custom repository is only trusted when this build has a signing key to
+    // verify its manifests. Without one, a user-edited settings.json could
+    // point updates at any repository and get arbitrary code installed.
+    if updates_must_be_signed() {
+        if let Some(custom) = normalize_repo(&s.update_repo) {
+            if !repos
+                .iter()
+                .any(|repo| repo.eq_ignore_ascii_case(&custom))
+            {
+                repos.push(custom);
+            }
+        }
+    }
+    repos
+}
+
+/// True when this copy runs from the machine-wide Program Files install.
+fn machine_install_scope() -> bool {
+    brand::same_dir(&brand::exe_dir(), &brand::machine_install_dir())
+}
+
+/// Updates to a machine-wide install are privileged. The app asks the SYSTEM
+/// manager, or an elevator-built copy does it itself. A standard account never
+/// gets a UAC prompt it cannot answer.
+fn needs_manager_for_update() -> bool {
+    managed_session() || (machine_install_scope() && !is_elevated())
+}
+
+fn ask_manager_to_update(shared: &Shared, ctx: &egui::Context, tag: &str) -> bool {
+    if !manager_available() {
+        let msg = format!(
+            "Version {tag} is ready, but this all-users install is updated by the Titanium manager. Ask a device administrator to turn on the SYSTEM manager option, or install the update as administrator."
+        );
+        set_update_status(shared, ctx, msg.clone(), false);
+        log_update(shared, msg);
+        return false;
+    }
+    if !request_manager_update() {
+        let msg = format!(
+            "The Titanium manager could not start the update for {tag}. Nothing was changed."
+        );
+        set_update_status(shared, ctx, msg.clone(), false);
+        log_update(shared, msg);
+        return false;
+    }
+    set_update_status(
+        shared,
+        ctx,
+        format!("Installing {tag}. {} closes and reopens in the tray when finished.", brand::NAME),
+        false,
+    );
+    log_update(shared, format!("Asked the Titanium manager to install {tag}"));
+    shared.state.lock().unwrap().update_available = None;
+    thread::sleep(Duration::from_millis(500));
+    exit_now(0);
+    false
 }
 
 /// A small, non-secret copy of the update choices so `updater.exe` can read
@@ -11404,6 +13418,7 @@ fn write_update_settings_mirror(s: &Settings) {
     }
     let value = serde_json::json!({
         "repo": update_repo(s),
+        "repos": update_repos(s),
         "prerelease": s.update_prerelease || s.update_dev_beta,
         "dev_beta": s.update_dev_beta,
     });
@@ -11448,7 +13463,7 @@ fn run_update_check(
     if let Ok(mut st) = shared.state.lock() {
         st.update_check_failed = false;
     }
-    let repo = update_repo(s);
+    let repos = update_repos(s);
     let install_after = {
         let mut st = shared.state.lock().unwrap();
         st.update_available = None;
@@ -11513,8 +13528,14 @@ fn run_update_check(
         }
         set_update_status(shared, ctx, format!("{repair_note}{msg}"), busy);
     };
-    if !repo.contains('/') {
-        finish("Set the GitHub repository first, as owner/repo.".to_string(), false);
+    if repos.is_empty() || !repos.iter().all(|repo| repo.contains('/')) {
+        let msg = if s.update_dev_beta {
+            "Dev beta updates need a separate dev repository. Enter owner/repo in Settings > System > Updates under Dev repository, or turn off Install beta dev updates."
+                .to_string()
+        } else {
+            "Set the GitHub repository first, as owner/repo.".to_string()
+        };
+        finish(msg, false);
         return;
     }
     if s.offline_mode {
@@ -11528,12 +13549,17 @@ fn run_update_check(
         shared,
         ctx,
         format!(
-            "Checking {repo} for a newer release (running {}).",
+            "Checking {} for a newer release (running {}).",
+            repos.join(" and "),
             env!("CARGO_PKG_VERSION")
         ),
         true,
     );
-    match check_github_release(&repo, s.update_prerelease || s.update_dev_beta) {
+    match check_github_releases_mode(
+        &repos,
+        s.update_prerelease || s.update_dev_beta,
+        s.update_dev_beta,
+    ) {
         Err(e) => {
             finish(format!("Update check failed: {e}"), false);
             log_update(shared, format!("Check failed: {e}"));
@@ -11543,7 +13569,10 @@ fn run_update_check(
                 st.update_check_failed = true;
             }
         }
-        Ok(release) => {
+        Ok(choice) => {
+            note_update_check();
+            let release = choice.target;
+            let chain_releases = choice.chain;
             // A missing uninstaller can be restored from the release that
             // matches this build, without waiting for an update.
             if !s.offline_mode
@@ -11578,23 +13607,44 @@ fn run_update_check(
                 );
                 return;
             };
-            let found = FoundUpdate::new(&release, exe);
-            // Only offer the update after its updater.exe is downloaded into
-            // the update folder. Without the helper the install cannot run.
-            let Some(staged_updater) = ensure_updater_from_found(shared, &found) else {
-                let msg = format!(
-                    "Update check failed: could not download updater.exe from {}. Nothing was changed.",
-                    release.tag
-                );
-                finish(msg.clone(), false);
-                log_update(shared, msg);
-                return;
-            };
-            debug_log(format!(
-                "update: updater.exe for {} is ready at {}",
-                release.tag,
-                staged_updater.display()
-            ));
+            let mut found = FoundUpdate::new(&release, exe);
+            // A critical or emergency release can be marked in its notes or in
+            // update.json. It installs even when automatic installs and bug
+            // fixes are switched off.
+            let mut critical = text_marks_critical(&release.name)
+                || text_marks_critical(&release.body);
+            if !critical {
+                critical = manifest_marks_critical(&release);
+            }
+            found.critical = critical;
+            // Every newer release with an exe is installed in order inside one
+            // updater run: 1.0.0 installs 1.5.0, then 2.0.0, then starts 2.0.0.
+            if chain_releases.len() > 1 {
+                found.chain = chain_releases
+                    .iter()
+                    .filter_map(|step| {
+                        step.exe().map(|asset| FoundUpdate::new(step, asset))
+                    })
+                    .collect();
+            }
+            // Managed and all-users updates do not download a helper into
+            // user AppData. The restricted manager runs its own verified helper.
+            if !needs_manager_for_update() {
+                let Some(staged_updater) = ensure_updater_from_found(shared, &found) else {
+                    let msg = format!(
+                        "Update check failed: could not download updater.exe from {}. Nothing was changed.",
+                        release.tag
+                    );
+                    finish(msg.clone(), false);
+                    log_update(shared, msg);
+                    return;
+                };
+                debug_log(format!(
+                    "update: updater.exe for {} is ready at {}",
+                    release.tag,
+                    staged_updater.display()
+                ));
+            }
             // A fix for this same version is a small repair, so it installs with
             // no notice, no alarm and no window of its own when that setting is
             // on. Anything else keeps the usual announcement.
@@ -11604,16 +13654,22 @@ fn run_update_check(
             // Dev beta fixes install on their own when the user asks for dev
             // beta updates and turns on automatic dev fixes. They do not wait
             // for the normal automatic-install switch.
-            let dev_fix = s.silent_fix_updates
-                && s.silent_fix_dev
-                && s.update_dev_beta
+            let dev_fix = s.update_dev_beta
+                && s.update_dev_beta_fixes
                 && beta_fix
                 && is_newer(&release.tag, env!("CARGO_PKG_VERSION"));
-            let quiet = s.silent_fix_updates
+            let quiet = !critical
+                && s.silent_fix_updates
                 && (((beta_fix && s.silent_fix_betas) || (!beta_fix && s.silent_fix_bugs))
                     && is_fix_release(&release.tag, env!("CARGO_PKG_VERSION"))
                     || dev_fix);
             QUIET_INSTALL.store(quiet, Ordering::SeqCst);
+            if critical {
+                debug_log(format!(
+                    "update: {} is marked critical/emergency, so it installs even with automatic installs and bug fixes off",
+                    release.tag
+                ));
+            }
             if dev_fix {
                 debug_log(format!(
                     "update: {} is a dev fix for {}, so it installs automatically and quietly",
@@ -11635,7 +13691,10 @@ fn run_update_check(
             // A click on "Check for updates now" reports what it found and lets
             // the user choose; only the automatic check, or an explicit
             // "Install now", installs on its own.
-            if ((!s.update_auto_apply || min_feedback.is_some()) && !install_after) && !dev_fix {
+            if ((!s.update_auto_apply || min_feedback.is_some()) && !install_after)
+                && !dev_fix
+                && !critical
+            {
                 {
                     let mut st = shared.state.lock().unwrap();
                     st.update_available = Some(found);
@@ -11715,6 +13774,10 @@ fn install_release(shared: &Shared, ctx: &egui::Context, found: &FoundUpdate) {
         ));
     }
     let manual = MANUAL_INSTALL.load(Ordering::SeqCst);
+    if needs_manager_for_update() {
+        ask_manager_to_update(shared, ctx, &tag);
+        return;
+    }
     if !manual {
         // An automatic install stays silent even when it needs an elevation
         // restart. The restart cannot rely on this process's toast state.
@@ -11751,6 +13814,184 @@ fn install_release(shared: &Shared, ctx: &egui::Context, found: &FoundUpdate) {
     if let Err(e) = fs::create_dir_all(&dir) {
         set_update_status(shared, ctx, format!("Cannot create {}: {e}", dir.display()), false);
         return;
+    }
+    // A copy behind several releases installs every intermediate version in
+    // one updater run: 1.0.0 -> 1.5.0 -> 2.0.0, without starting 1.5.0. The
+    // updater downloads each release and runs its script in order, then starts
+    // the final app once.
+    if found.chain.len() > 1 {
+        let steps = found.chain.clone();
+        let total = steps.len();
+        let current_running = match std::env::current_exe() {
+            Ok(path) => path,
+            Err(e) => {
+                set_update_status(shared, ctx, format!("Cannot find my own path: {e}"), false);
+                return;
+            }
+        };
+        let install = brand::exe_dir();
+        let logs = brand::data_root().join("logs");
+        let _ = fs::create_dir_all(&logs);
+        let log = logs.join("update.log");
+        let versions = versions_dir();
+        let _ = fs::create_dir_all(&versions);
+        let chain_dir = dir.join("chain");
+        let _ = fs::remove_dir_all(&chain_dir);
+        if let Err(e) = fs::create_dir_all(&chain_dir) {
+            set_update_status(shared, ctx, format!("Cannot create {}: {e}", chain_dir.display()), false);
+            return;
+        }
+        let _ = crate::payload::write_record(&brand::data_dir().join(crate::payload::RECORD_NAME));
+        let mut prev_source = env!("CARGO_PKG_VERSION").to_string();
+        let mut prev_current = current_running.clone();
+        let mut prev_target = current_running.clone();
+        let mut jobs: Vec<serde_json::Value> = Vec::new();
+        let mut scripts: Vec<String> = Vec::new();
+        for (i, step) in steps.iter().enumerate() {
+            let step_version = plain_version(&step.tag);
+            set_update_status(
+                shared,
+                ctx,
+                format!(
+                    "Preparing update {} of {} ({})...",
+                    i + 1,
+                    total,
+                    step.tag
+                ),
+                true,
+            );
+            let step_dir = chain_dir.join(format!(
+                "{}-{}",
+                i,
+                brand::version_folder(&step_version)
+            ));
+            if let Err(e) = fs::create_dir_all(&step_dir) {
+                set_update_status(shared, ctx, format!("Cannot create {}: {e}", step_dir.display()), false);
+                return;
+            }
+            let (plan, exe_hash) = match prepare_update_plan(step, &step_dir, &install) {
+                Ok(plan) => plan,
+                Err(e) => {
+                    set_update_status(shared, ctx, format!("Update files for {} failed: {e}", step.tag), false);
+                    log_update(shared, format!("Update files for {} failed: {e}", step.tag));
+                    return;
+                }
+            };
+            let target = match &plan.exe_name {
+                Some(name) => install.join(name),
+                None if i == 0 => {
+                    if brand::in_install_dir() {
+                        install.join(brand::EXE)
+                    } else {
+                        prev_current.clone()
+                    }
+                }
+                None => prev_target.clone(),
+            };
+            if let Err(e) = write_rollback_journal(&prev_source, &step_version, &plan) {
+                set_update_status(shared, ctx, format!("Could not write the rollback record: {e}"), false);
+                return;
+            }
+            let script_path = dir.join(format!("apply-update-{i}.cmd"));
+            let new_exe = step_dir.join("new.exe");
+            if let Err(e) = apply_update_script(
+                &new_exe,
+                &plan,
+                &step_version,
+                &prev_source,
+                &prev_current,
+                &target,
+                &script_path,
+                i + 1 == total,
+                i == 0,
+                &log,
+                &versions,
+            ) {
+                set_update_status(shared, ctx, format!("Could not write the update script: {e}"), false);
+                return;
+            }
+            scripts.push(script_path.to_string_lossy().to_string());
+            jobs.push(serde_json::json!({
+                "tag": step.tag,
+                "version": step_version,
+                "script": script_path.to_string_lossy(),
+                "exe_url": step.exe,
+                "dest": new_exe.to_string_lossy(),
+                "sha256": exe_hash,
+                "size": step.size,
+            }));
+            prev_source = step_version;
+            prev_current = target.clone();
+            prev_target = target;
+        }
+        // The next start records the final tag as the attempted version, so a
+        // failed chain does not install the same releases forever.
+        let _ = fs::write(update_attempt_note(), &tag);
+        let job_path = dir.join("updater-chain.json");
+        let progress_path = dir.join("chain-progress.txt");
+        let script_progress = dir.join("progress.txt");
+        let value = serde_json::json!({
+            "steps": jobs,
+            "scripts": scripts,
+            "current_exe": current_running.to_string_lossy(),
+            "install_dir": install.to_string_lossy(),
+            "progress": progress_path.to_string_lossy(),
+            "script_progress": script_progress.to_string_lossy(),
+        });
+        if let Err(e) = fs::write(
+            &job_path,
+            serde_json::to_string_pretty(&value).unwrap_or_default(),
+        ) {
+            set_update_status(shared, ctx, format!("Could not write the update job: {e}"), false);
+            return;
+        }
+        let quiet = QUIET_INSTALL.load(Ordering::SeqCst);
+        if !quiet {
+            show_toast(
+                shared,
+                ctx,
+                format!("Installing {tag}. {} will reopen by itself.", brand::NAME),
+            );
+        }
+        let Some(updater) = ensure_updater_from_found(shared, found) else {
+            let msg = format!(
+                "The update helper updater.exe could not be downloaded from {tag}, so the update did not start."
+            );
+            set_update_status(shared, ctx, msg.clone(), false);
+            log_update(shared, msg);
+            return;
+        };
+        set_update_status(
+            shared,
+            ctx,
+            format!("Downloading and installing {} updates to {tag}...", total),
+            true,
+        );
+        if let Err(e) = start_update_job(&job_path, manual, Some(&updater)) {
+            set_update_status(shared, ctx, e, false);
+            return;
+        }
+        log_update(shared, format!("Started updater.exe for {} releases", total));
+        shared.state.lock().unwrap().update_available = None;
+        log_update(
+            shared,
+            format!(
+                "Installing {} releases in order, then starting {tag}",
+                total
+            ),
+        );
+        set_update_status(
+            shared,
+            ctx,
+            format!(
+                "Installing {} updates to {tag}. {} closes and reopens when finished.",
+                total,
+                brand::NAME
+            ),
+            false,
+        );
+        thread::sleep(Duration::from_millis(500));
+        exit_now(0);
     }
     // The manifest and every file it names are fetched and checked first: a
     // signature or hash failure must leave the installation untouched.
@@ -12203,12 +14444,13 @@ fn updater(shared: Arc<Shared>, ctx: egui::Context) {
                 ready,
             )
         };
-        let every = Duration::from_secs(s.update_every_minutes.max(30) as u64 * 60);
+        let every = Duration::from_secs(s.update_every_minutes.max(60) as u64 * 60);
+        let asked = want || want_install || want_repair || want_move || want_rollback;
         let due = s.update_check_on
-            && last.map_or(true, |t| t.elapsed() >= next_gap(update_failed, every));
+            && last.map_or(true, |t| t.elapsed() >= next_gap(update_failed, every))
+            && (asked || last.is_some() || !update_check_recent(every));
         // A queued button press sets `busy` for instant feedback, so requests
         // override it; automatic checks still wait for the thread to be free.
-        let asked = want || want_install || want_repair || want_move || want_rollback;
         if (asked || due) && (!busy || asked) {
             last = Some(Instant::now());
             if want_rollback {
@@ -14179,6 +16421,8 @@ struct Snap {
     closing: Option<Instant>,
     /// The state of the administrator logon task, from the last apply.
     admin_task: AdminTaskState,
+    /// The state of the pre-sign-in SYSTEM task.
+    system_task: AdminTaskState,
 }
 
 /// The appearance inputs that decide when the look has to be rebuilt.
@@ -14572,13 +16816,37 @@ impl App {
             settings.last_version = env!("CARGO_PKG_VERSION").to_string();
             settings.save();
         }
-        let admin_task = apply_autostart(
-            settings.start_with_windows,
-            settings.start_hidden,
-            settings.autostart_scope == AutostartScope::AllAccounts,
-            settings.run_as_admin,
-        );
-        set_admin_marker(settings.run_as_admin);
+        let admin_ok = settings.run_as_admin && can_elevate();
+        let admin_task = if system_session() {
+            if run_wait("schtasks.exe", &["/query", "/tn", brand::NAME]) {
+                AdminTaskState::Ready
+            } else {
+                AdminTaskState::Off
+            }
+        } else {
+            apply_autostart(
+                settings.start_with_windows,
+                settings.start_hidden,
+                settings.autostart_scope == AutostartScope::AllAccounts,
+                admin_ok,
+            )
+        };
+        if !system_session() {
+            set_admin_marker(admin_ok);
+        }
+        let system_task = if system_task_installed() {
+            AdminTaskState::Ready
+        } else if settings.start_as_system && is_elevated() {
+            apply_system_task(true)
+        } else if settings.start_as_system {
+            AdminTaskState::NoRights
+        } else {
+            AdminTaskState::Off
+        };
+        if system_task == AdminTaskState::Ready && !settings.start_as_system {
+            settings.start_as_system = true;
+            settings.save();
+        }
         OS_REDUCE_MOTION.store(os_reduce_motion(), Ordering::Relaxed);
         apply_theme(&cc.egui_ctx, &settings);
         apply_fonts(&cc.egui_ctx, settings.dyslexic_font, &settings.font_choice);
@@ -14669,6 +16937,7 @@ impl App {
             tray_hidden: AtomicBool::new(start_hidden),
             tray_ok: AtomicBool::new(false),
             admin_task: AtomicU8::new(admin_task.as_u8()),
+            system_task: AtomicU8::new(system_task.as_u8()),
             battery_health_want: AtomicBool::new(false),
         });
 
@@ -14872,6 +17141,7 @@ impl App {
             alert: st.alert,
             power: st.power,
             admin_task: AdminTaskState::from_u8(self.shared.admin_task.load(Ordering::Relaxed)),
+            system_task: AdminTaskState::from_u8(self.shared.system_task.load(Ordering::Relaxed)),
             snooze_left: st
                 .snooze
                 .and_then(|(_, t)| t.checked_duration_since(now))
@@ -14916,6 +17186,7 @@ impl App {
                 body: u.body.clone(),
                 size: u.size,
                 prerelease: u.prerelease,
+                critical: u.critical,
             }),
             rollback: st.rollback.as_ref().map(|(v, _)| v.clone()),
             rollbacks: if lists {
@@ -16285,23 +18556,30 @@ impl App {
 
         s.fix();
         if s != before {
-            if s.start_with_windows != before.start_with_windows
+            if (s.start_with_windows != before.start_with_windows
                 || s.start_hidden != before.start_hidden
                 || s.autostart_scope != before.autostart_scope
-                || s.run_as_admin != before.run_as_admin
+                || s.run_as_admin != before.run_as_admin)
+                && !system_session()
             {
                 let admin_task = apply_autostart(
                     s.start_with_windows,
                     s.start_hidden,
                     s.autostart_scope == AutostartScope::AllAccounts,
-                    s.run_as_admin,
+                    s.run_as_admin && can_elevate(),
                 );
                 self.shared
                     .admin_task
                     .store(admin_task.as_u8(), Ordering::Relaxed);
             }
-            if s.run_as_admin != before.run_as_admin {
+            if s.run_as_admin != before.run_as_admin && !system_session() {
                 set_admin_marker(s.run_as_admin);
+            }
+            if s.start_as_system != before.start_as_system {
+                let system_task = apply_system_task(s.start_as_system);
+                self.shared
+                    .system_task
+                    .store(system_task.as_u8(), Ordering::Relaxed);
             }
             if s.history_keep_days != before.history_keep_days
                 || s.event_keep_days != before.event_keep_days
@@ -17327,18 +19605,30 @@ fn github_auth(req: ureq::Request) -> ureq::Request {
     }
 }
 
+/// The shared octocrab client for the token saved in Settings. The environment
+/// token `GITHUB_TOKEN` takes priority inside the shared client.
+fn github_client() -> github::GitHubClient {
+    github::GitHubClient::for_token(github_token())
+}
+
 /// Read one DWORD from HKEY_CURRENT_USER.
 #[cfg(windows)]
 fn reg_dword(sub: &str, name: &str) -> Option<u32> {
     use windows_sys::Win32::Foundation::ERROR_SUCCESS;
-    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
-    let sub: Vec<u16> = sub.encode_utf16().chain(std::iter::once(0)).collect();
+    use windows_sys::Win32::System::Registry::{
+        RegGetValueW, HKEY_CURRENT_USER, HKEY_USERS, RRF_RT_REG_DWORD,
+    };
+    let (root, path) = match system_user_sid() {
+        Some(sid) => (HKEY_USERS, format!("{sid}\\{sub}")),
+        None => (HKEY_CURRENT_USER, sub.to_string()),
+    };
+    let sub: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
     let name: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
     let mut value: u32 = 0;
     let mut size = std::mem::size_of::<u32>() as u32;
     let status = unsafe {
         RegGetValueW(
-            HKEY_CURRENT_USER,
+            root,
             sub.as_ptr(),
             name.as_ptr(),
             RRF_RT_REG_DWORD,
@@ -21480,20 +23770,27 @@ fn dashboard(
     ui.add_space(8.0);
 
     // Turned on in Settings; without administrator rights Windows can keep
-    // alarms behind the active window, so offer the restart here too.
+    // alarms behind the active window, so offer the restart here too. A
+    // standard account cannot elevate, so it gets an explanation, not a prompt.
     if (s.elevated_alerts || s.tamper_protection) && !is_elevated() {
         card(ui, "ADMINISTRATOR RIGHTS NEEDED", |ui| {
-            if s.elevated_alerts {
-                ui.label("Restart as administrator so alarms can come to the front of other windows.");
-            }
-            if s.tamper_protection {
-                ui.label("Restart as administrator so tamper protection can install its Windows task.");
-            }
-            if ui.button("Restart as administrator").clicked() {
-                s.save();
-                if restart_elevated() {
-                    exit_now(0);
+            if can_elevate() {
+                if s.elevated_alerts {
+                    ui.label("Restart as administrator so alarms can come to the front of other windows.");
                 }
+                if s.tamper_protection {
+                    ui.label("Restart as administrator so tamper protection can install its Windows task.");
+                }
+                if ui.button("Restart as administrator").clicked() {
+                    s.save();
+                    if restart_elevated() {
+                        exit_now(0);
+                    }
+                }
+            } else {
+                ui.label(gray(
+                    "This Windows account cannot get administrator rights. Ask an administrator to turn this on for you.",
+                ));
             }
         });
     }
@@ -24168,14 +26465,14 @@ fn tab_system(
             ui.label("Check every");
             ui.add(
                 egui::DragValue::new(&mut s.update_every_minutes)
-                    .range(30..=1440)
+                    .range(60..=1440)
                     .speed(5.0)
                     .suffix(" min"),
             )
-            .on_hover_text("30 minutes at the shortest, 24 hours at the longest.");
+            .on_hover_text("60 minutes at the shortest, 24 hours at the longest. Checks use the public github.com release page, not the API, so they do not spend the GitHub API limit.");
         });
         ui.label(gray(
-            "Updates are read from the public repository without signing in.",
+            "Updates are read from the public repository without signing in. Normal checks use the github.com releases/latest redirect. Beta and dev checks use the public releases feed. Both avoid the GitHub API rate limit.",
         ));
         ui.label(gray(format!(
             "{} has no update server: it reads the latest release of this repository, so each release must carry {}.",
@@ -24192,21 +26489,21 @@ fn tab_system(
                 "Get beta builds and their fixes before the normal release. Turn it off to stop new betas; this copy stays on its beta until the next normal release. A beta may be less stable.",
             ));
         });
-        ui.checkbox(&mut s.update_dev_beta, "Download dev beta updates");
+        ui.checkbox(&mut s.update_dev_beta, "Install beta dev updates");
         if s.update_dev_beta {
             ui.label(gray(
-                "Dev beta updates use the repository and optional GitHub token below. The token is kept on this PC only and is sent only to GitHub.",
+                "Dev beta updates come only from the dev repository below. There is no default dev repository, so enter one first. Only the latest release in that repository is installed; older dev releases are skipped.",
             ));
             ui.horizontal_wrapped(|ui| {
-                ui.label("GitHub repository:");
+                ui.label("Dev repository:");
                 ui.add(
                     egui::TextEdit::singleline(&mut s.update_repo)
                         .desired_width(300.0)
-                        .hint_text(format!("owner/repo  (default: {UPDATE_REPO})")),
+                        .hint_text("owner/repo  (no default)"),
                 );
             });
             ui.label(gray(
-                "Enter owner/repo or a full GitHub link, for example https://github.com/owner/repo.",
+                "Enter owner/repo or a full GitHub link, for example https://github.com/owner/repo. This is separate from the normal release repository.",
             ));
             ui.horizontal_wrapped(|ui| {
                 ui.label("GitHub token:");
@@ -24217,6 +26514,25 @@ fn tab_system(
                         .hint_text("Optional GitHub token"),
                 );
             });
+            ui.checkbox(
+                &mut s.update_dev_beta_fixes,
+                "Install beta dev bug fixes automatically",
+            );
+            ui.label(gray(
+                "A beta dev bug fix is a newer beta or dev release in that repository. It installs without a notice or a window when this is on. It does not need the normal automatic install switch.",
+            ));
+        } else {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Custom repository:");
+                ui.add(
+                    egui::TextEdit::singleline(&mut s.update_repo)
+                        .desired_width(300.0)
+                        .hint_text(format!("owner/repo  (default: {UPDATE_REPO})")),
+                );
+            });
+            ui.label(gray(
+                "Optional. A custom repository is only checked with normal releases when this build has a signing key.",
+            ));
         }
         ui.checkbox(&mut s.silent_fix_updates, "Install a fix without a notice or a window");
         if s.silent_fix_updates {
@@ -24225,10 +26541,6 @@ fn tab_system(
             ));
             ui.checkbox(&mut s.silent_fix_bugs, "Automatically install bug fixes");
             ui.checkbox(&mut s.silent_fix_betas, "Automatically install beta fixes");
-            ui.checkbox(&mut s.silent_fix_dev, "Automatically install dev fixes");
-            ui.label(gray(
-                "Dev fixes install on their own when Download dev beta updates is on. They do not need automatic installs for normal updates.",
-            ));
         }
         ui.checkbox(&mut s.update_auto_apply, "Install updates automatically");
         ui.checkbox(
@@ -24269,6 +26581,10 @@ fn tab_system(
                 .stroke(Stroke::new(1.0_f32, accent().gamma_multiply(0.6)))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
+                    let critical = snap
+                        .update_info
+                        .as_ref()
+                        .map_or(false, |i| i.tag == tag && i.critical);
                     ui.horizontal(|ui| {
                         let name = snap
                             .update_info
@@ -24277,6 +26593,9 @@ fn tab_system(
                             .filter(|n| !n.trim().is_empty() && n != &tag)
                             .unwrap_or_else(|| format!("Update {tag} is available"));
                         ui.label(RichText::new(name).size(14.5).strong());
+                        if critical {
+                            pill(ui, "Critical", Color32::from_rgb(251, 146, 60));
+                        }
                         pill(ui, "New", accent());
                     });
                     if let Some(info) = snap.update_info.as_ref().filter(|i| i.tag == tag) {
@@ -24291,14 +26610,19 @@ fn tab_system(
                             if info.prerelease { " · pre-release" } else { "" }
                         )));
                         if !info.body.is_empty() {
-                            let preview: String = info.body.lines().take(8).collect::<Vec<_>>().join("\n");
-                            ui.label(RichText::new(preview).small());
-                            if info.body.lines().count() > 8 {
-                                ui.label(gray("The What's new window shows the rest after the install."));
-                            }
+                            ui.label(gray("What's new in this update:"));
+                            egui::ScrollArea::vertical()
+                                .id_salt("update-description-preview")
+                                .max_height(180.0)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    markdown_ui_sized(ui, info.body.trim(), 13.0);
+                                });
                         }
                     }
-                    ui.label(gray(if s.update_auto_apply {
+                    ui.label(gray(if critical {
+                        "This is a critical update. It installs even when automatic installs and bug fixes are off, and all intermediate versions are installed in order."
+                    } else if s.update_auto_apply {
                         "It installs by itself on the next automatic check, or install it now."
                     } else {
                         "Automatic installs are off, so nothing changes until you pick one."
@@ -24480,6 +26804,8 @@ fn tab_system(
             "The window disappears from the taskbar and leaves its icon in the tray next to the clock. Use Open {} there to bring it back, or Quit to exit completely.",
             brand::NAME
         )));
+        let startup_locked = snap.system_task == AdminTaskState::Ready || system_session();
+        ui.add_enabled_ui(!startup_locked, |ui| {
         ui.checkbox(&mut s.start_with_windows, "Start with Windows");
         if s.start_with_windows {
             ui.horizontal_wrapped(|ui| {
@@ -24495,44 +26821,93 @@ fn tab_system(
                     "All accounts on this PC",
                 );
             });
+            let admin_mode = s.run_as_admin && can_elevate();
             if s.autostart_scope == AutostartScope::AllAccounts {
-                if s.run_as_admin {
+                if admin_mode {
                     ui.label(gray(
-                        "The administrator logon task covers this Windows account only, so All accounts is not used while Always run as administrator is on.",
+                        "Windows uses one logon task for every account on this PC. Accounts in Administrators start it with administrator rights and no prompt. Other accounts start it normally. Each account keeps its own settings.",
                     ));
                 } else {
                     ui.label(gray(
                         "This puts Titanium Guard in the machine-wide Windows Run key, so every account starts it when it signs in. Each account keeps its own settings.",
                     ));
-                    if !is_elevated() {
+                }
+                match snap.admin_task {
+                    AdminTaskState::Ready => {
                         ui.label(
-                            RichText::new(
-                                "All-account startup needs administrator rights. Restart Titanium Guard as administrator once to add it.",
-                            )
+                            RichText::new(if admin_mode {
+                                format!("Ready: Windows starts {} for every account at sign-in, with administrator rights where the account has them.", brand::NAME)
+                            } else {
+                                format!("Ready: Windows starts {} for every account at sign-in.", brand::NAME)
+                            })
+                            .small()
+                            .color(Color32::from_rgb(74, 222, 128)),
+                        );
+                    }
+                    AdminTaskState::NoRights => {
+                        ui.label(
+                            RichText::new(if can_elevate() {
+                                "All-account startup needs administrator rights once. Restart Titanium Guard as administrator to finish this."
+                            } else {
+                                "All-account startup needs administrator rights. Ask an administrator to turn this on for you."
+                            })
                             .small()
                             .color(Color32::from_rgb(251, 146, 60)),
                         );
-                        if ui.button("Restart as administrator").clicked() {
+                        if can_elevate() && ui.button("Restart as administrator").clicked() {
                             s.save();
+                            if !s.run_as_admin {
+                                set_admin_marker(true);
+                            }
                             if restart_elevated() {
                                 exit_now(0);
                             }
                         }
                     }
+                    AdminTaskState::Failed => {
+                        ui.label(
+                            RichText::new(if can_elevate() {
+                                "Windows would not add the all-account startup entry. The debug log has the reason. Restart as administrator and turn this on again."
+                            } else {
+                                "Windows would not add the all-account startup entry. The debug log has the reason. Ask an administrator to turn this on for you."
+                            })
+                            .small()
+                            .color(Color32::from_rgb(251, 146, 60)),
+                        );
+                    }
+                    AdminTaskState::Off => {}
                 }
+            } else if snap.admin_task == AdminTaskState::Failed {
+                ui.label(
+                    RichText::new("Windows would not add the startup entry. The debug log has the reason.")
+                        .small()
+                        .color(Color32::from_rgb(251, 146, 60)),
+                );
             }
-            if !s.run_as_admin {
+            if !s.run_as_admin && can_elevate() {
                 ui.label(gray(
                     "To start at sign-in with administrator rights and no UAC prompt, also turn on Always run as administrator below. Windows then uses a logon task instead of the Run entry.",
                 ));
             }
         }
         ui.checkbox(&mut s.run_as_admin, "Always run as administrator");
-        if s.run_as_admin {
+        if s.run_as_admin && !can_elevate() {
+            ui.label(
+                RichText::new(format!(
+                    "This Windows account cannot get administrator rights. {} starts normally and opens no Windows prompt. Ask an administrator to turn this on for the account.",
+                    brand::NAME
+                ))
+                .small()
+                .color(Color32::from_rgb(251, 146, 60)),
+            );
+        } else if s.run_as_admin {
             ui.label(gray(format!(
-                "{} restarts through the Windows prompt when you open it by hand. With Start with Windows on, Windows uses a logon task that runs with administrator rights, so a sign-in starts it with no prompt, even on battery. An alarm then stays above a window that runs as administrator too. The task covers this Windows account only.",
+                "{} restarts through the Windows prompt when you open it by hand. With Start with Windows on, Windows uses a logon task that runs with administrator rights, so a sign-in starts it with no prompt, even on battery. An alarm then stays above a window that runs as administrator too.",
                 brand::NAME
             )));
+            if s.start_with_windows && s.autostart_scope == AutostartScope::ThisAccount {
+                ui.label(gray("The logon task covers this Windows account only. Choose All accounts on this PC to start every account too."));
+            }
             if s.start_with_windows {
                 match snap.admin_task {
                     AdminTaskState::Ready => {
@@ -24590,6 +26965,62 @@ fn tab_system(
                         exit_now(0);
                     }
                 }
+            }
+        }
+        });
+        if startup_locked {
+            ui.label(gray("The Titanium system manager starts at boot and opens the app for each signed-in account, so these startup entries are not used while it is on. Turn off the manager option below to use them again."));
+        }
+        ui.separator();
+        let may_manage_system = can_elevate();
+        ui.add_enabled(
+            may_manage_system,
+            egui::Checkbox::new(
+                &mut s.start_as_system,
+                "Use the Titanium system manager (advanced)",
+            ),
+        );
+        ui.label(gray(format!(
+            "Creates a Windows boot task that runs the small restricted Titanium manager as SYSTEM. The manager opens {} for each signed-in account with that account's own token, so the app starts in the tray and keeps that user's settings and AppData. Privileged actions such as updates go through the manager's fixed local pipe; no user paths, scripts or settings are trusted. Needs administrator rights once. Only use this on a trusted PC.",
+            brand::NAME
+        )));
+        if s.start_as_system || snap.system_task != AdminTaskState::Off {
+            match snap.system_task {
+                AdminTaskState::Ready => {
+                    ui.label(
+                        RichText::new(format!(
+                            "Ready: the Titanium system manager starts at boot and opens {} in the tray for each signed-in account. Standard accounts get no UAC prompt.",
+                            brand::NAME
+                        ))
+                        .small()
+                        .color(Color32::from_rgb(74, 222, 128)),
+                    );
+                }
+                AdminTaskState::NoRights => {
+                    ui.label(
+                        RichText::new(if can_elevate() {
+                            "Windows needs administrator rights once to create the boot task. Restart as administrator to finish this."
+                        } else {
+                            "The pre-sign-in task needs administrator rights. Ask an administrator to turn this on for you."
+                        })
+                        .small()
+                        .color(Color32::from_rgb(251, 146, 60)),
+                    );
+                    if can_elevate() && ui.button("Restart as administrator").clicked() {
+                        s.save();
+                        if restart_elevated() {
+                            exit_now(0);
+                        }
+                    }
+                }
+                AdminTaskState::Failed => {
+                    ui.label(
+                        RichText::new("Windows would not create the manager task. Install the app for all users first; the debug log has the reason.")
+                            .small()
+                            .color(Color32::from_rgb(251, 146, 60)),
+                    );
+                }
+                AdminTaskState::Off => {}
             }
         }
         ui.add_enabled(s.start_with_windows, egui::Checkbox::new(&mut s.start_hidden, "Start hidden in the tray"));
@@ -24882,12 +27313,16 @@ fn tab_system(
             )
         }));
         if s.elevated_alerts && !admin {
-            if ui.button("Restart as administrator").clicked() {
-                s.save();
-                if restart_elevated() {
-                    exit_now(0);
+            if can_elevate() {
+                if ui.button("Restart as administrator").clicked() {
+                    s.save();
+                    if restart_elevated() {
+                        exit_now(0);
+                    }
+                    *msg = "Administrator permission was refused; alarms still work, but may open behind other windows.".to_string();
                 }
-                *msg = "Administrator permission was refused; alarms still work, but may open behind other windows.".to_string();
+            } else {
+                ui.label(gray("Ask an administrator to turn this on for your account."));
             }
         }
     });
@@ -24933,11 +27368,13 @@ fn tab_system(
                             *msg = e;
                         }
                     }
-                } else {
+                } else if can_elevate() {
                     *msg = format!(
                         "Restart {} as administrator to enable tamper protection.",
                         brand::NAME
                     );
+                } else {
+                    *msg = "Tamper protection needs administrator rights. Ask an administrator to turn it on for you.".to_string();
                 }
             } else {
                 disable_guard();
@@ -24945,12 +27382,16 @@ fn tab_system(
             }
         }
         if s.tamper_protection && !admin {
-            if ui.button("Restart as administrator").clicked() {
-                s.save();
-                if restart_elevated() {
-                    exit_now(0);
+            if can_elevate() {
+                if ui.button("Restart as administrator").clicked() {
+                    s.save();
+                    if restart_elevated() {
+                        exit_now(0);
+                    }
+                    *msg = "Administrator permission was refused; tamper protection stays off.".to_string();
                 }
-                *msg = "Administrator permission was refused; tamper protection stays off.".to_string();
+            } else {
+                ui.label(gray("Ask an administrator to turn this on for your account."));
             }
         }
     });
@@ -25288,13 +27729,44 @@ fn main() -> eframe::Result {
         guard_loop();
         return Ok(());
     }
+    // Older builds made the Guard exe the SYSTEM task. Hand that old task over
+    // to the small Titanium manager, then exit so the Guard exe is not locked
+    // during updates.
+    if std::env::args().any(|a| a == "--system-launcher") {
+        if current_process_is_system() && trusted_system_exe().is_some() {
+            let manager = brand::machine_install_dir().join(brand::MANAGER_EXE);
+            // Only hand over to a manager that has the restricted mode. An
+            // older Titanium.exe would open its full GUI as SYSTEM.
+            let manager_version = format!("v{}", env!("CARGO_PKG_VERSION"));
+            if manager.is_file() && program_has_version(&manager, &manager_version) {
+                use std::os::windows::process::CommandExt;
+                let _ = std::process::Command::new(manager)
+                    .arg("--system-manager")
+                    .creation_flags(0x0800_0000)
+                    .spawn();
+            } else {
+                system_launcher_log("guard stopped: the installed Titanium manager is too old; reinstall the suite");
+            }
+        }
+        return Ok(());
+    }
+    // Headless SYSTEM update agent, started only by the Titanium manager.
+    if std::env::args().any(|a| a == "--system-update-agent") {
+        system_update_agent();
+        return Ok(());
+    }
+    if std::env::args().any(|a| a == "--system-manager") {
+        // The manager itself is Titanium.exe. Do not run the full app as SYSTEM.
+        system_launcher_log("guard stopped: manager mode belongs to Titanium.exe");
+        return Ok(());
+    }
     // Move old PowerGuard settings into the Titanium Apps folder before any
     // part of the app reads them.
     migrate_legacy_data_root();
     install_auto_bug_reporter();
     set_app_id();
     debug_log("main: starting");
-    if migrate_legacy_install() {
+    if !system_session() && migrate_legacy_install() {
         return Ok(());
     }
     // An elevated copy started by "Move it to the install folder": install this
@@ -25336,15 +27808,20 @@ fn main() -> eframe::Result {
     if setup_shared::refresh_browser_link() {
         debug_log("extension: refreshed the browser link");
     }
-    // "Always run as administrator": a start without rights goes through the
-    // Windows prompt once, so alarms stay above elevated windows too. The
-    // marker is plain text, so it works before the app lock is opened.
+    // "Always run as administrator": an administrator's start without rights
+    // goes through the Windows prompt once, so alarms stay above elevated
+    // windows too. A standard account cannot answer that prompt, so it starts
+    // normally instead. The marker is plain text, so it works before the lock.
     if admin_marker_set() && !is_elevated() {
-        debug_log("admin: starting again through the Windows prompt");
-        if restart_elevated() {
-            return Ok(());
+        if should_elevate_on_start(true, false, can_elevate()) {
+            debug_log("admin: starting again through the Windows prompt");
+            if restart_elevated() {
+                return Ok(());
+            }
+            debug_log("admin: the prompt was closed, so this copy keeps running without rights");
+        } else {
+            debug_log("admin: this Windows account cannot get administrator rights, so the app keeps running normally without a prompt");
         }
-        debug_log("admin: the prompt was closed, so this copy keeps running without rights");
     }
     // The app lock comes before anything encrypted is read.
     if lock_enabled() && !unlock_window() {
@@ -25352,7 +27829,7 @@ fn main() -> eframe::Result {
         return Ok(());
     }
 
-    let start_hidden = std::env::args().any(|a| a == "--background");
+    let start_hidden = std::env::args().any(|a| a == "--background") || system_session();
     let start_minimized = !start_hidden && std::env::args().any(|a| a == "--minimized");
 
     let mut viewport = egui::ViewportBuilder::default()
@@ -25867,6 +28344,100 @@ mod update_tests {
         )
         .unwrap();
         assert_eq!(picked.tag, "v0.50.0");
+    }
+
+    #[test]
+    fn a_chain_installs_every_intermediate_release_in_order() {
+        let releases = vec![
+            release_for_test("v2.0.0", true, false),
+            release_for_test("v1.7.0", false, false),
+            release_for_test("v1.5.0", true, false),
+            release_for_test("v1.0.0", true, false),
+        ];
+        let target = target_release(releases.clone(), "1.0.0").unwrap();
+        assert_eq!(target.tag, "v2.0.0");
+        let chain = release_chain(&releases, "1.0.0", &target);
+        let tags: Vec<&str> = chain.iter().map(|r| r.tag.as_str()).collect();
+        // 1.7.0 has no exe, so it is skipped; 1.5.0 and 2.0.0 are both kept.
+        assert_eq!(tags, vec!["v1.5.0", "v2.0.0"]);
+        // A higher release without an exe does not become the target.
+        let releases_no_final = vec![
+            release_for_test("v2.0.0", false, false),
+            release_for_test("v1.5.0", true, false),
+        ];
+        let target = target_release(releases_no_final.clone(), "1.0.0").unwrap();
+        assert_eq!(target.tag, "v1.5.0");
+    }
+
+    #[test]
+    fn critical_and_emergency_markers_are_recognised() {
+        assert!(text_marks_critical("Notes\n[critical] fixes a security hole"));
+        assert!(text_marks_critical("EMERGENCY: true\ninstall now"));
+        assert!(text_marks_critical("critical update for all users"));
+        assert!(!text_marks_critical("normal bug fixes"));
+        assert!(manifest_is_critical(&serde_json::json!({"critical": true})));
+        assert!(manifest_is_critical(&serde_json::json!({"emergency": true})));
+        assert!(manifest_is_critical(&serde_json::json!({"severity": "critical"})));
+        assert!(!manifest_is_critical(&serde_json::json!({"critical": false})));
+    }
+
+    #[test]
+    fn dev_repository_has_no_default_and_is_used_alone() {
+        let mut s = Settings::default();
+        s.update_dev_beta = true;
+        s.update_repo = "owner/dev-builds".to_string();
+        let repos = update_repos(&s);
+        if updates_must_be_signed() {
+            assert_eq!(repos, vec!["owner/dev-builds"]);
+        } else {
+            assert!(repos.is_empty());
+        }
+        // No dev repository and the normal repository are not defaults for dev.
+        s.update_repo = String::new();
+        assert!(update_repos(&s).is_empty());
+        s.update_repo = UPDATE_REPO.to_string();
+        assert!(update_repos(&s).is_empty());
+        // Normal updates keep the built-in repository first.
+        s.update_dev_beta = false;
+        s.update_repo = "owner/custom".to_string();
+        let repos = update_repos(&s);
+        assert_eq!(repos[0], UPDATE_REPO);
+        if updates_must_be_signed() {
+            assert!(repos.iter().any(|r| r == "owner/custom"));
+        }
+    }
+
+    #[test]
+    fn a_kept_build_remembers_its_original_exe_name() {
+        let old = Path::new(r"C:\Program Files\Titanium Apps\versions\PowerGuard-0.42.0.exe");
+        assert_eq!(
+            backup_exe_name(old, "0.42.0").as_deref(),
+            Some("PowerGuard.exe")
+        );
+        let new = Path::new(r"C:\Program Files\Titanium Apps\versions\TitaniumGuard-0.43.1-old2.exe");
+        assert_eq!(
+            backup_exe_name(new, "v0.43.1").as_deref(),
+            Some("TitaniumGuard.exe")
+        );
+    }
+
+    #[test]
+    fn rollback_undoes_folder_renames_after_the_step_ran() {
+        let journal = RollbackJournal {
+            source: "1.5.0".to_string(),
+            target: "2.0.0".to_string(),
+            ops: vec![RollbackJournalOp {
+                kind: "rename".to_string(),
+                from: Some(r"C:\App\assets\Logos".to_string()),
+                to: Some(r"C:\App\assets".to_string()),
+                stash: r"C:\Data\rollback-stash\1-5-0\0".to_string(),
+                marker: r"C:\Data\rollback-stash\1-5-0\0.done".to_string(),
+            }],
+        };
+        let script = rollback_layout_lines(&[journal]);
+        assert!(script.contains("if not exist \"C:\\Data\\rollback-stash\\1-5-0\\0.done\" goto undo_0_0_done"));
+        assert!(script.contains("if exist \"C:\\App\\assets\" move /y \"C:\\App\\assets\" \"C:\\App\\assets\\Logos\""));
+        assert!(script.contains(":undo_0_0_done"));
     }
 
     #[test]
@@ -26771,11 +29342,56 @@ mod startup_tests {
     }
 
     #[test]
+    fn the_logon_task_xml_covers_all_accounts_and_battery() {
+        let exe = Path::new(r"C:\Program Files\Titanium Apps\TitaniumGuard.exe");
+        let all = admin_task_xml(exe, true, true).expect("all-account XML");
+        assert!(all.contains("<GroupId>S-1-5-32-545</GroupId>"));
+        assert!(all.contains("<RunLevel>HighestAvailable</RunLevel>"));
+        assert!(all.contains("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>"));
+        assert!(all.contains("<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>"));
+        assert!(all.contains("<StartWhenAvailable>true</StartWhenAvailable>"));
+        assert!(all.contains("<Arguments>--background</Arguments>"));
+        let one = admin_task_xml(exe, false, false).expect("one-account XML");
+        assert!(one.contains("<UserId>"));
+        assert!(one.contains("<Arguments>--minimized</Arguments>"));
+        assert!(!one.contains("S-1-5-32-545"));
+    }
+
+    #[test]
     fn startup_entries_start_minimized_unless_hidden() {
         assert_eq!(startup_arg(false), " --minimized");
         assert_eq!(startup_arg(true), " --background");
         assert_eq!(startup_args(false), vec!["--minimized"]);
         assert_eq!(startup_args(true), vec!["--background"]);
+    }
+
+    #[test]
+    fn a_standard_account_is_never_asked_to_elevate_on_start() {
+        assert!(!should_elevate_on_start(true, false, false));
+        assert!(should_elevate_on_start(true, false, true));
+        assert!(!should_elevate_on_start(true, true, true));
+        assert!(!should_elevate_on_start(false, false, true));
+    }
+
+    #[test]
+    fn the_system_task_starts_the_restricted_manager_as_system() {
+        let exe = Path::new(r"C:\Program Files\Titanium Apps\Titanium.exe");
+        let xml = system_task_xml(exe).expect("system task XML");
+        assert!(xml.contains("<BootTrigger>"));
+        assert!(xml.contains("<UserId>S-1-5-18</UserId>"));
+        assert!(xml.contains("<RunLevel>HighestAvailable</RunLevel>"));
+        assert!(xml.contains("<Arguments>--system-manager</Arguments>"));
+        assert!(xml.contains(r"C:\Program Files\Titanium Apps\Titanium.exe"));
+        assert!(xml.contains("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>"));
+    }
+
+    #[test]
+    fn a_sid_reads_in_the_standard_form() {
+        let sid = [1u8, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 0x21, 0x02, 0, 0];
+        assert_eq!(
+            sid_to_string(sid.as_ptr() as *const std::ffi::c_void).as_deref(),
+            Some("S-1-5-32-545")
+        );
     }
 }
 

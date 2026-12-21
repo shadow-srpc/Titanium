@@ -5,6 +5,9 @@
 #[path = "../brand.rs"]
 mod brand;
 
+#[path = "../github_public.rs"]
+mod github_public;
+
 #[path = "../shell.rs"]
 mod shell;
 
@@ -55,6 +58,7 @@ fn main() -> eframe::Result<()> {
             install_calculator: false,
             install_player: false,
             install_photos: false,
+            install_pack: false,
         };
         let mut text = format!(
             "Elevated: {}\r\nSettings: {}\r\n",
@@ -150,18 +154,33 @@ fn main() -> eframe::Result<()> {
 
     let admin = setup::is_admin();
     let all_users_arg = std::env::args().any(|a| a == "--all-users");
+    let this_user_arg = std::env::args().any(|a| a == "--this-user");
+    let existing_machine = brand::machine_install_dir().join(brand::EXE).is_file();
+    // A copy started with administrator rights installs for all users by
+    // default. Running setup as the administrator account used to install only
+    // for that account, so another Windows user found no program or shortcut.
     let start_scope = if all_users_arg {
+        Scope::AllUsers
+    } else if this_user_arg {
+        Scope::ThisUser
+    } else if admin || existing_machine {
         Scope::AllUsers
     } else {
         Scope::ThisUser
     };
     setup::set_per_user(start_scope == Scope::ThisUser);
+    setup::setup_log(format!(
+        "installer opened: version {}, administrator {}, default scope {}",
+        setup::VERSION,
+        admin,
+        if start_scope == Scope::AllUsers { "all users" } else { "this user" }
+    ));
 
     let title = "Titanium Apps Installer".to_string();
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(title.clone())
-        .with_inner_size([440.0, 438.0])
-        .with_min_inner_size([410.0, 410.0]);
+        .with_inner_size([500.0, 580.0])
+        .with_min_inner_size([460.0, 540.0]);
     if let Some(icon) = setup::icon() {
         viewport = viewport.with_icon(icon);
     }
@@ -207,10 +226,12 @@ struct SetupApp {
     calculator: bool,
     player: bool,
     photos: bool,
+    pack: bool,
     done_at: Option<Instant>,
     error: Option<String>,
     progress: f32,
     step_label: String,
+    started_at: Option<Instant>,
     rx: Option<Receiver<Msg>>,
     icon: Option<egui::TextureHandle>,
     ctx: egui::Context,
@@ -231,10 +252,12 @@ impl SetupApp {
             calculator: false,
             player: false,
             photos: false,
+            pack: false,
             done_at: None,
             error: None,
             progress: 0.0,
             step_label: String::new(),
+            started_at: None,
             rx: None,
             icon,
             ctx,
@@ -278,26 +301,41 @@ impl SetupApp {
             install_calculator: self.calculator,
             install_player: self.player,
             install_photos: self.photos,
+            install_pack: self.pack,
         };
         let extras = setup::ExtraApps {
             notes: self.notes,
             calculator: self.calculator,
             player: self.player,
             photos: self.photos,
+            pack: self.pack,
         };
+        setup::setup_log(format!(
+            "install requested: scope {}, target {}, extras notes={} calculator={} player={} photos={} manager={}",
+            if self.scope == Scope::AllUsers { "all users" } else { "this user" },
+            self.target_dir().display(),
+            self.notes,
+            self.calculator,
+            self.player,
+            self.photos,
+            self.manager
+        ));
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
         self.error = None;
         self.progress = 0.0;
         self.step_label = "Preparing".to_string();
+        self.started_at = Some(Instant::now());
         self.step = Step::Installing;
         let ctx = self.ctx.clone();
         thread::spawn(move || {
             let result = setup::resolve_sources(&source, extras, &mut |p, msg| {
+                setup::setup_log(format!("prepare: {:.0}% {msg}", p * 100.0));
                 let _ = tx.send(Msg::Progress(p, msg));
                 ctx.request_repaint();
             })
             .and_then(|sources| {
+                setup::setup_log(format!("sources: app {}, uninstaller {}", sources.app.display(), sources.uninstaller.display()));
                 setup::install_with_sources(
                     &sources.app,
                     &sources.uninstaller,
@@ -306,13 +344,19 @@ impl SetupApp {
                     sources.calculator.as_deref(),
                     sources.player.as_deref(),
                     sources.photos.as_deref(),
+                    sources.pack.as_deref(),
                     &opts,
                     &mut |p, msg| {
+                        setup::setup_log(format!("install: {:.0}% {msg}", p * 100.0));
                         let _ = tx.send(Msg::Progress(p, msg));
                         ctx.request_repaint();
                     },
                 )
             });
+            match &result {
+                Ok(()) => setup::setup_log("install result: success"),
+                Err(e) => setup::setup_log(format!("install result: failed: {e}")),
+            }
             let _ = tx.send(Msg::Done(result));
             ctx.request_repaint();
         });
@@ -416,14 +460,14 @@ fn primary(text: &str) -> egui::Button<'static> {
     egui::Button::new(RichText::new(text.to_owned()).size(14.0).strong().color(INK))
         .fill(ACCENT)
         .rounding(egui::Rounding::same(8.0))
-        .min_size(egui::vec2(132.0, 38.0))
+        .min_size(egui::vec2(140.0, 40.0))
 }
 
 fn secondary(text: &str) -> egui::Button<'static> {
     egui::Button::new(RichText::new(text.to_owned()).size(13.5))
         .fill(CONTROL)
         .rounding(egui::Rounding::same(8.0))
-        .min_size(egui::vec2(104.0, 38.0))
+        .min_size(egui::vec2(112.0, 40.0))
 }
 
 fn card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
@@ -434,6 +478,35 @@ fn card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
         .stroke(egui::Stroke::new(1.0_f32, LINE))
         .show(ui, add)
         .inner
+}
+
+fn human_eta(seconds: u64) -> String {
+    if seconds <= 5 {
+        "a few seconds".to_string()
+    } else if seconds < 60 {
+        format!("about {seconds} seconds")
+    } else if seconds < 120 {
+        "about 1 minute".to_string()
+    } else {
+        format!("about {} minutes", (seconds + 30) / 60)
+    }
+}
+
+fn eta_text(progress: f32, started: Option<Instant>) -> String {
+    if progress >= 0.999 {
+        return "Finishing".to_string();
+    }
+    let Some(started) = started else {
+        return "Estimating time left...".to_string();
+    };
+    if progress < 0.03 || started.elapsed().as_secs() < 1 {
+        return "Estimating time left...".to_string();
+    }
+    let remaining = started.elapsed().as_secs_f64() * (1.0 - progress as f64) / progress as f64;
+    format!(
+        "Estimated time left: {}",
+        human_eta(remaining.ceil().max(1.0) as u64)
+    )
 }
 
 fn check_mark(painter: &egui::Painter, center: egui::Pos2, color: Color32) {
@@ -468,6 +541,15 @@ fn header(ui: &mut egui::Ui, icon: &Option<egui::TextureHandle>) {
                     .size(12.0)
                     .color(MUTED),
             );
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let button = egui::Button::new(RichText::new("View log").size(11.5))
+                .fill(CONTROL)
+                .rounding(egui::Rounding::same(6.0))
+                .min_size(egui::vec2(88.0, 32.0));
+            if ui.add(button).on_hover_text(setup::setup_log_path().display().to_string()).clicked() {
+                setup::open_setup_log();
+            }
         });
     });
 }
@@ -556,6 +638,7 @@ impl eframe::App for SetupApp {
                             ui.horizontal_wrapped(|ui| {
                                 ui.checkbox(&mut self.player, "Titanium Player");
                                 ui.checkbox(&mut self.photos, "Titanium Photos");
+                                ui.checkbox(&mut self.pack, "Titanium Pack");
                             });
                         });
                         ui.add_space(4.0);
@@ -567,6 +650,11 @@ impl eframe::App for SetupApp {
                         if let Some(err) = &self.error {
                             ui.add_space(8.0);
                             error_note(ui, err);
+                            ui.label(
+                                RichText::new(format!("Log: {}", setup::setup_log_path().display()))
+                                    .size(10.5)
+                                    .color(MUTED),
+                            );
                         }
                     }
                     Step::Installing => {
@@ -591,16 +679,28 @@ impl eframe::App for SetupApp {
                                     .color(ACCENT),
                             );
                         });
-                        ui.add_space(8.0);
-                        ui.label(
-                            RichText::new(if self.step_label.is_empty() {
-                                "Preparing"
-                            } else {
-                                &self.step_label
-                            })
-                            .size(12.5)
-                            .color(MUTED),
-                        );
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(if self.step_label.is_empty() {
+                                    "Preparing"
+                                } else {
+                                    &self.step_label
+                                })
+                                .size(12.5)
+                                .color(MUTED),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(
+                                        RichText::new(eta_text(self.progress, self.started_at))
+                                            .size(12.0)
+                                            .color(ACCENT),
+                                    );
+                                },
+                            );
+                        });
                     }
                     Step::Done => {
                         ui.horizontal(|ui| {
@@ -650,14 +750,8 @@ impl eframe::App for SetupApp {
                 }
 
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-                    ui.add_space(2.0);
+                    ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        let hint = match self.step {
-                            Step::Ready => "Nothing is changed until you press Install.",
-                            Step::Installing => "Keep this window open until it finishes.",
-                            Step::Done => "This window closes by itself in a moment.",
-                        };
-                        ui.label(RichText::new(hint).size(11.5).color(MUTED));
                         ui.with_layout(
                             egui::Layout::right_to_left(egui::Align::Center),
                             |ui| match self.step {
@@ -687,6 +781,13 @@ impl eframe::App for SetupApp {
                             },
                         );
                     });
+                    ui.add_space(2.0);
+                    let hint = match self.step {
+                        Step::Ready => "Nothing is changed until you press Install.",
+                        Step::Installing => "Keep this window open until it finishes.",
+                        Step::Done => "This window closes by itself in a moment.",
+                    };
+                    ui.label(RichText::new(hint).size(11.5).color(MUTED));
                 });
             });
     }

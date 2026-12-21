@@ -795,7 +795,7 @@ fn apply_patch(
                 let number = match key.as_str() {
                     "notcharging_minutes" => number.clamp(2, 120),
                     "powerplan_level" => number.clamp(1, 90),
-                    "update_every_minutes" => number.clamp(30, 1440),
+                    "update_every_minutes" => number.clamp(60, 1440),
                     _ => number.min(600),
                 };
                 settings[key] = json!(number);

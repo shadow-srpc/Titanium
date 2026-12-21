@@ -130,27 +130,46 @@ hiding to the tray and the exact folder each start runs from.
 choice. **This Windows account** adds a per-user Run entry and needs no
 administrator rights. **All accounts on this PC** adds the machine-wide Run entry
 in `HKLM\Software\Microsoft\Windows\CurrentVersion\Run`, so every account
-starts PowerGuard when it signs in; that needs administrator rights, and the app
-offers a restart as administrator when it is not elevated. Each account still
-keeps its own settings in its own profile. Switching back, or turning the switch
-off, removes both entries when the app has the rights to do it.
+starts the app when it signs in; that needs administrator rights. An
+administrator account is offered a restart as administrator when it is not
+elevated, and a standard account sees a note instead. Each account still keeps
+its own settings in its own profile. Switching back, or turning the switch
+off, removes the entry when the app has the rights to do it. Another account
+running with default settings does not remove an all-account entry.
 
 When **Start with Windows** is on, PowerGuard starts minimized by default, so
 only its taskbar button appears. **Start hidden in the tray** hides it from the
 taskbar too.
 
+**Use the Titanium system manager (advanced)** creates a Windows boot task
+that runs the small restricted Titanium manager as SYSTEM. The manager opens
+Guard for each signed-in account with that account's own token, so the app
+starts in the tray and keeps that user's settings and AppData. Privileged
+actions such as updates go through the manager's fixed local pipe; no user
+paths, scripts or settings are trusted. Standard accounts get no UAC prompt.
+The app still appears after sign-in, because Windows blocks normal windows from
+the sign-in screen. This is off by default, needs administrator rights once,
+and should only be used on a trusted PC. Turning it off and uninstalling removes
+the task.
+
 **Always run as administrator** makes every start elevated, so an alarm window
 stays above a window that runs as administrator too. Windows does not let a
 normal program raise itself without a prompt, so this works in two parts: a
 start by hand goes through the UAC prompt once, and **Start with Windows** makes
-a logon task called `PowerGuard` with "Run with highest privileges" instead of
-the Run entry, which starts it at sign-in with no prompt. The task starts on
-battery and keeps running when the charger comes out, so a laptop on battery
-still starts the app at sign-in. Making the task needs administrator rights
-once. The task covers this Windows account only, so the all-account choice is
-not used while the switch is on. Turning the switch off deletes the task and
-puts the Run entry back if **Start with Windows** is still on. Uninstalling
-removes the task too.
+a logon task called `Titanium Guard` instead of the Run entry, which starts it at
+sign-in with no prompt. With **All accounts on this PC**, the task covers the
+built-in Users group: accounts in Administrators start it elevated with no
+prompt, and other accounts start it normally. A standard account never gets a
+UAC prompt at startup. If **Always run as administrator** is on for a standard
+account, the app keeps running normally without administrator rights. The task
+starts on battery and keeps running when the charger comes out, so a laptop on
+battery still starts the app at sign-in. Making the task needs administrator
+rights once. Turning the switch off deletes the task. Uninstalling removes the
+task too.
+
+The installer sets the scope from the account that runs it. Started as
+administrator, it installs for all users by default into
+`C:\Program Files\Titanium Apps`. Use `--this-user` to force a per-user install.
 
 ## Where settings and user data live
 
