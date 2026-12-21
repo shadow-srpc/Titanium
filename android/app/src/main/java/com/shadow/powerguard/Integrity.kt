@@ -66,9 +66,24 @@ object Integrity {
 
     fun message(): String = result?.items?.joinToString("\n") ?: ""
 
+    /** Check again now, even when this process passed an earlier check. */
+    fun recheck(context: Context): Failure? {
+        synchronized(this) {
+            result = verify(context.applicationContext)
+            checked = true
+            return result
+        }
+    }
+
     /** True when the app may show this screen. Otherwise open the warning. */
     fun allowed(activity: Activity): Boolean {
-        if (verifyIfNeeded(activity) == null) return true
+        val protection = try {
+            Settings.get(activity).tamperProtection
+        } catch (e: Exception) {
+            false
+        }
+        val failure = if (protection) recheck(activity) else verifyIfNeeded(activity)
+        if (failure == null) return true
         try {
             activity.startActivity(Intent(activity, IntegrityActivity::class.java))
         } catch (e: Exception) {
@@ -209,7 +224,7 @@ object Integrity {
             }
         }
         for (path in actual.keys) {
-            if (!baseline.containsKey(path)) {
+            if (!baseline.containsKey(path) && isProtectedAssetPath(path, baseline)) {
                 failures.add("Unexpected bundled file: $path")
             }
         }
@@ -256,6 +271,19 @@ object Integrity {
         }
 
         return if (failures.isEmpty()) null else Failure(failures.distinct())
+    }
+
+    /**
+     * Only folders that hold a shipped asset are protected. Android libraries
+     * merge their own assets into other top-level folders (geoid_map, images,
+     * webkit, dexopt and similar). Those files are part of the signed APK, not
+     * this app's baseline, so they must not be reported as tampering.
+     */
+    private fun isProtectedAssetPath(path: String, baseline: Map<String, String>): Boolean {
+        val slash = path.indexOf('/')
+        if (slash <= 0) return false
+        val root = path.substring(0, slash)
+        return baseline.keys.any { it.startsWith("$root/") }
     }
 
     private fun collectAssets(

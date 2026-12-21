@@ -19,7 +19,8 @@ class Settings private constructor(context: Context) {
 
     private val metaKeys = setOf(
         "profiles_json", "active_profile", "per_profile", "lock_all_profiles",
-        "simple_mode", "debug_mode", "update_last_check", "messages_last_check"
+        "simple_mode", "debug_mode", "update_last_check", "messages_last_check",
+        "tamper_protection"
     )
 
     private fun key(name: String): String =
@@ -486,6 +487,11 @@ class Settings private constructor(context: Context) {
     var startOnBoot: Boolean
         get() = sp.getBoolean(key("start_on_boot"), true)
         set(v) = putBool("start_on_boot", v)
+
+    /** Check the app files and signing certificate again while it runs. */
+    var tamperProtection: Boolean
+        get() = sp.getBoolean("tamper_protection", true)
+        set(v) = sp.edit().putBoolean("tamper_protection", v).apply()
 
     // ---- app usage
     var usageOn: Boolean

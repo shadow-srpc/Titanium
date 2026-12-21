@@ -768,7 +768,13 @@ class SettingsActivity : AppCompatActivity() {
                     "Start after a restart",
                     "The watch returns when the phone starts again.",
                     s.startOnBoot
-                ) { s.startOnBoot = it }
+                ) { s.startOnBoot = it },
+                Ui.switchRow(
+                    this,
+                    "Tamper protection",
+                    "Checks the app files and signing certificate again while the app runs. If they change, it stops the app and shows the safety warning. Android still lets the user stop or uninstall the app.",
+                    s.tamperProtection
+                ) { s.tamperProtection = it }
             )
         )
     }

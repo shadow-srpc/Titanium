@@ -129,6 +129,11 @@ if not exist "target\release\repair.exe" (
   exit /b 1
 )
 
+if not exist "target\release\tamper.exe" (
+  echo tamper.exe was not built.
+  exit /b 1
+)
+
 rem A copy of the helper for checking the update window. It shows a fake run
 rem and changes nothing. Do not upload it with a release.
 copy /y "target\release\updater.exe" "target\release\tester-updater.exe" >nul
@@ -152,5 +157,6 @@ echo   target\release\updater.exe
 echo   target\release\rollback.exe
 echo   target\release\repair.exe
 echo.
-echo Test window (do not upload):
+echo Test windows (do not upload):
 echo   target\release\tester-updater.exe
+echo   target\release\tamper.exe

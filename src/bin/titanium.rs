@@ -381,6 +381,52 @@ fn manager_caller_is_guard(pipe: windows_sys::Win32::Foundation::HANDLE) -> bool
     }
 }
 
+/// The process id and start time of the pipe caller, so Guard can tell which
+/// program made an untrusted request and close it only if it is still the same
+/// process. The start time is a Windows FILETIME.
+#[cfg(windows)]
+fn manager_caller_info(pipe: windows_sys::Win32::Foundation::HANDLE) -> Option<(u32, Option<u64>)> {
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId;
+    use windows_sys::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    unsafe {
+        let mut pid = 0u32;
+        if GetNamedPipeClientProcessId(pipe, &mut pid) == 0 || pid == 0 {
+            return None;
+        }
+        let mut start = None;
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if !process.is_null() {
+            let mut created = FILETIME {
+                dwLowDateTime: 0,
+                dwHighDateTime: 0,
+            };
+            let mut exited = FILETIME {
+                dwLowDateTime: 0,
+                dwHighDateTime: 0,
+            };
+            let mut kernel = FILETIME {
+                dwLowDateTime: 0,
+                dwHighDateTime: 0,
+            };
+            let mut user = FILETIME {
+                dwLowDateTime: 0,
+                dwHighDateTime: 0,
+            };
+            if GetProcessTimes(process, &mut created, &mut exited, &mut kernel, &mut user) != 0 {
+                let ft = ((created.dwHighDateTime as u64) << 32) | created.dwLowDateTime as u64;
+                if ft > 0 {
+                    start = Some(ft);
+                }
+            }
+            CloseHandle(process);
+        }
+        Some((pid, start))
+    }
+}
+
 /// The fixed local pipe. Only PING and UPDATE are accepted, and only from the
 /// machine-installed Titanium Guard. No paths, URLs, scripts or settings come
 /// from the caller.
@@ -461,7 +507,16 @@ fn manager_serve_pipe() {
             String::new()
         };
         if !manager_caller_is_guard(pipe) {
-            manager_log("manager: refused a request from an untrusted process");
+            let line = match manager_caller_info(pipe) {
+                Some((pid, Some(start))) => format!(
+                    "manager: refused a request from an untrusted process (pid {pid}, start {start})"
+                ),
+                Some((pid, None)) => {
+                    format!("manager: refused a request from an untrusted process (pid {pid})")
+                }
+                None => "manager: refused a request from an untrusted process".to_string(),
+            };
+            manager_log(&line);
             let bytes = b"ERR DENIED";
             let mut sent = 0u32;
             unsafe {
@@ -840,6 +895,7 @@ fn download_asset(asset: &Asset, dest: &Path) -> Result<(), String> {
 fn user_shortcut(app_name: &str) -> PathBuf {
     brand::roaming()
         .join(r"Microsoft\Windows\Start Menu\Programs")
+        .join(brand::SUITE)
         .join(format!("{app_name}.lnk"))
 }
 

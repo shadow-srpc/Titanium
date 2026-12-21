@@ -7,7 +7,7 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
-val appVersionCode = 56
+val appVersionCode = 57
 val appVersionName = "0.43.3"
 val expectedSigningCert = (
     System.getenv("POWERGUARD_SIGNING_CERT_SHA256")

@@ -70,7 +70,7 @@ If an installed copy has broken exes, run `repair.exe` from the release folder t
 
 When your copy is behind several releases, one update installs every newer release in order inside the same updater run. For example, from 1.0.0 with 1.5.0 and 2.0.0 published, `updater.exe` installs 1.5.0 without starting it, then installs 2.0.0 and starts 2.0.0 once. The intermediate version is not opened for you and you do not need to click update again.
 
-The built-in repository is always checked for normal updates. With **Install beta dev updates** on, only the dev repository in Settings is checked, and only its latest release is installed.
+Normal updates always use only the built-in repository. There is no custom repository setting for normal updates. With **Install beta dev updates** on, only the dev repository and token in Settings are used, and only the latest release in that repository is installed.
 
 ## Beta channel
 
@@ -82,9 +82,9 @@ The built-in repository is always checked for normal updates. With **Install bet
 
 ### Dev beta updates
 
-**Install beta dev updates** is off by default. When it is on, the dev repository field is used on its own. There is no default dev repository, and the normal release repository is not checked in this mode. Only the latest release in that repository is installed; older dev releases are skipped.
+**Install beta dev updates** is off by default. When it is on, the dev repository field and GitHub token are used on their own. There is no default dev repository, and the normal release repository is not checked in this mode. Only the latest release in that repository is installed; older dev releases are skipped.
 
-**Install beta dev bug fixes automatically** installs a newer beta or dev release in that repository with no notice and no window. It does not need the normal automatic install switch. A custom or dev repository is only used by a build that has a signing key.
+**Install beta dev bug fixes automatically** installs a newer beta or dev release in that repository with no notice and no window. It does not need the normal automatic install switch. A dev repository is only used by a build that has a signing key.
 
 ## Silent fix releases
 

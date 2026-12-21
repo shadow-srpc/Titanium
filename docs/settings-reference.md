@@ -20,8 +20,8 @@ A fresh install gets the defaults in `src/main.rs`. An existing file always wins
 | --- | --- |
 | **Alarms** | Profile levels, snooze, critical alarm buttons. |
 | **Reminders** | Bedtime and events and reminders. |
-| **Sound** | Warning, critical and fully charged sounds, charger sounds, volume, speech. |
-| **Alert screen** | Warning, critical and full alert style, popup and text look, extra info. |
+| **Sound** | Warning, critical, fully charged and security sounds, charger sounds, volume, speech. |
+| **Alert screen** | Warning, critical, full and security alert style, popup and text look, extra info. |
 | **Schedule** | Quiet hours, gentle mode, pause alarms. |
 | **Extras** | Not charging, fast drain, battery saver, webhooks, charging guard, app usage, app lock and limits, quick actions. |
 | **Security** | App lock, profiles, input lock. |
@@ -153,7 +153,7 @@ The system page sets:
 - Debug log retention.
 - Backup, import and reset.
 - Alarms above other apps.
-- Tamper protection.
+- Tamper protection and the security warning.
 - Uninstall.
 
 The debug log card sets:
@@ -201,11 +201,16 @@ Useful fields:
 - `update_every_minutes` (60 to 1440)
 - `update_dev_beta`
 - `update_dev_beta_fixes`
-- `update_repo` (no default dev repository)
+- `update_repo` (dev beta repository only; no default)
 - `offline_mode`
 - `run_in_background`
 - `start_with_windows`
 - `run_as_admin`
+- `tamper_protection`
+- `tamper_alarm`
+- `tamper_terminate_threat` (best-effort close of an identified tampering program, off by default)
+- `tamper_check_minutes`
+- `tamper` (security alert style, output, window, colour, sound, voice and fallback message)
 - `theme`
 - `popup_scale`
 - `popup_margin`

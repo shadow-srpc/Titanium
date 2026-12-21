@@ -1705,6 +1705,7 @@ pub fn uninstall(
     if let Some(p) = user_start_menu_shortcut() {
         links.push(p);
     }
+    links.extend(crate::shell::legacy_start_menu_shortcuts());
     if let Some(p) = desktop_shortcut() {
         links.push(p);
     }
@@ -1716,6 +1717,7 @@ pub fn uninstall(
             progress(0.3 + removed, format!("Removed {}", lnk.display()));
         }
     }
+    crate::shell::remove_empty_start_menu_folders();
 
     if keep_settings {
         progress(0.55, "Kept your settings and logs".to_string());

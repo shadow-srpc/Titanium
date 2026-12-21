@@ -33,6 +33,7 @@ class MonitorService : Service() {
     private var notChargingFired = false
     private var lastNoticeText = ""
     private var nextUpdateCheck = 0L
+    private var nextIntegrityCheck = 0L
     private var nextMessageCheck = 0L
     private var nextCommandCheck = 0L
     private var updateChecking = false
@@ -82,6 +83,7 @@ class MonitorService : Service() {
         nextUpdateCheck = nextDueUpdateCheck(settings)
         Notifications.ensure(this)
         Palette.refresh(this)
+        nextIntegrityCheck = System.currentTimeMillis() + 30_000L
         startForeground(
             Notifications.MONITOR_ID,
             Notifications.monitor(this, getString(R.string.monitor_watching))
@@ -178,9 +180,20 @@ class MonitorService : Service() {
     }
 
     private fun poll() {
-        val b = battery() ?: return
         val now = System.currentTimeMillis()
         val s = settings
+        // Tamper protection: check the signed app files again while running.
+        if (s.tamperProtection && now >= nextIntegrityCheck) {
+            nextIntegrityCheck = now + 30_000L
+            if (Integrity.recheck(this) != null) {
+                DebugLog.log(this, "integrity: tamper protection stopped the app")
+                finishAlarm()
+                Integrity.halt(this)
+                stopSelf()
+                return
+            }
+        }
+        val b = battery() ?: return
         Palette.refresh(this)
         val quiet = QuietHours.isActive(s, now)
         val bedtime = QuietHours.isBedtime(s, now)

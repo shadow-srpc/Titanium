@@ -32,17 +32,19 @@ Each alert has its own card:
 - **Warning alert**
 - **Critical alert**
 - **Fully charged alert**
+- **Security (tamper) alert**
 
 Each card sets:
 
 - **Shows as**: sound and screen, sound only, or screen only.
 - **Screen style**: whole screen, large window or corner popup.
-- **Only a Dismiss button (no snooze)**.
+- **Show this alert in its own window while Titanium Guard is open**.
+- **Only a Dismiss button (no snooze)** for the battery alerts.
 - The corner position for a corner popup.
-- The message text.
+- The message text. For the security alert this is the fallback when no details are available.
 - The alert colour.
 
-The volume, repeat count and speech are on **Settings > Sound**.
+The volume, repeat count and speech are on **Settings > Sound**. The security alert is whole screen, blue and with three sounds by default, with no flashing. Its voice reads the same headline and detail that it shows. Security alerts have centred action buttons at the bottom of the screen. They show OK and Fix files. They also show Roll back when an earlier Guard version is kept, and Terminate program and Quarantine program only when Guard identified the offending program, such as an untrusted system manager caller. Other alerts have their own buttons, such as Snooze and OK for reminders or Update now and Later for updates. Long alert text shrinks to fit so the buttons stay visible, with no scroll box.
 
 ## Popup and text look
 

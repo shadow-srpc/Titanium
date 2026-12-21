@@ -172,8 +172,17 @@ bug report code hides tokens, webhook links and common secret fields.
 
 On every start the app hashes its bundled assets and compares them with a
 baseline generated at build time. It also checks the package name, version
-code, version name and APK signing certificate. A missing, changed or extra
-file halts services and screens and shows a warning that names each item.
+code, version name and APK signing certificate. A missing or changed file
+halts services and screens and shows a warning that names each item. Extra
+files are checked only inside the app's own asset folders, so library assets
+merged by Android (for example `geoid_map/`, `images/`, `webkit/`, `dexopt/`
+and `notification_classifier_head.tflite`) are not reported as tampering.
+
+**Settings > Watching > Tamper protection** is on by default. While the app
+runs, it checks the app files and signing certificate again every 30 seconds
+and when a screen opens. If they change, it stops the alarm and the watch,
+posts the warning notification and opens the warning screen. Android still
+lets the user stop or uninstall the app; the app cannot block that.
 
 Set `POWERGUARD_SIGNING_CERT_SHA256` when you build to pin the release signing
 certificate. If it is not set, the first run records the certificate and later
@@ -342,7 +351,7 @@ android/TitaniumGuard.apk
 ```
 
 A check with `aapt2 dump badging` reads the file back as package
-`com.shadow.powerguard`, version name 0.43.3, version code 56, minimum Android
+`com.shadow.powerguard`, version name 0.43.3, version code 57, minimum Android
 8.0, target Android 14, with the floating alert permission
 (`SYSTEM_ALERT_WINDOW`) and the usage access permission
 (`PACKAGE_USAGE_STATS`). It is signed with the debug key and it is not in git:

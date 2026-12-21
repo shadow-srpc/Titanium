@@ -31,21 +31,82 @@ fn ignore(program: &str, args: &[&str]) {
     let _ = run(program, args);
 }
 
-/// Where the Start menu shortcut for the current brand lives.
-pub fn start_menu_shortcut() -> PathBuf {
+fn machine_programs_dir() -> PathBuf {
     let base = std::env::var_os("ProgramData")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
     base.join(r"Microsoft\Windows\Start Menu\Programs")
+}
+
+fn user_programs_dir() -> PathBuf {
+    brand::roaming().join(r"Microsoft\Windows\Start Menu\Programs")
+}
+
+/// Shortcut names the suite owns. Older builds put these directly under the
+/// Programs folder; new builds put them in the Titanium Apps folder.
+fn suite_shortcut_names() -> [&'static str; 7] {
+    [
+        brand::NAME,
+        "Titanium",
+        brand::NOTES_DIR,
+        brand::CALCULATOR_DIR,
+        brand::PLAYER_DIR,
+        brand::PHOTOS_DIR,
+        brand::PACK_DIR,
+    ]
+}
+
+/// Where the Start menu shortcut for the current brand lives.
+pub fn start_menu_shortcut() -> PathBuf {
+    machine_programs_dir()
+        .join(brand::SUITE)
         .join(format!("{}.lnk", brand::NAME))
 }
 
 pub fn user_start_menu_shortcut() -> Option<PathBuf> {
     Some(
-        brand::roaming()
-            .join(r"Microsoft\Windows\Start Menu\Programs")
+        user_programs_dir()
+            .join(brand::SUITE)
             .join(format!("{}.lnk", brand::NAME)),
     )
+}
+
+/// Start menu shortcuts from older builds, stored directly under Programs.
+pub fn legacy_start_menu_shortcuts() -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    for programs in [machine_programs_dir(), user_programs_dir()] {
+        for name in suite_shortcut_names() {
+            paths.push(programs.join(format!("{name}.lnk")));
+        }
+    }
+    paths
+}
+
+/// Remove the Titanium Apps Start menu folders when they hold no shortcuts.
+pub fn remove_empty_start_menu_folders() {
+    for programs in [machine_programs_dir(), user_programs_dir()] {
+        let _ = fs::remove_dir(programs.join(brand::SUITE));
+    }
+}
+
+/// Remove old shortcuts that sit directly under Programs after a new shortcut
+/// in the Titanium Apps folder is created.
+fn cleanup_legacy_start_menu_shortcuts(lnk: &Path) {
+    let Some(parent) = lnk.parent() else {
+        return;
+    };
+    if parent.file_name().and_then(|name| name.to_str()) != Some(brand::SUITE) {
+        return;
+    }
+    let Some(programs) = parent.parent() else {
+        return;
+    };
+    for name in suite_shortcut_names() {
+        let old = programs.join(format!("{name}.lnk"));
+        if old != lnk && old.is_file() {
+            let _ = fs::remove_file(old);
+        }
+    }
 }
 
 pub fn desktop_shortcut() -> Option<PathBuf> {
@@ -95,7 +156,7 @@ pub fn create_shortcut(lnk: &Path, target: &Path) -> Result<(), String> {
         ps_quote(target),
         brand::NAME
     );
-    run(
+    let result = run(
         "powershell.exe",
         &[
             "-NoProfile",
@@ -106,7 +167,11 @@ pub fn create_shortcut(lnk: &Path, target: &Path) -> Result<(), String> {
             &script,
         ],
     )
-    .map(|_| ())
+    .map(|_| ());
+    if result.is_ok() {
+        cleanup_legacy_start_menu_shortcuts(lnk);
+    }
+    result
 }
 
 /// Point any shortcut this brand already has at `target`. Used after an update

@@ -99,6 +99,7 @@ fn mix(a: [u8; 3], b: [u8; 3], t: f32) -> [u8; 3] {
     [f(a[0], b[0]), f(a[1], b[1]), f(a[2], b[2])]
 }
 
+
 /// Background, card and accent colours for the chosen theme.
 fn theme_colors(s: &Settings) -> ([u8; 3], [u8; 3], [u8; 3]) {
     match s.theme {
@@ -151,6 +152,11 @@ const UPDATE_CHECK_COOLDOWN: Duration = Duration::from_secs(10);
 const UPDATE_CHECK_FEEDBACK: Duration = Duration::from_secs(2);
 /// The update alarm is blue, so it reads as news rather than a battery warning.
 const UPDATE_ALERT_COLOR: [u8; 3] = [37, 99, 235];
+/// The security alert is dark red, so it stands apart from a battery warning.
+const TAMPER_ALERT_COLOR: [u8; 3] = [22, 78, 160];
+/// The old default red for the security warning. Saved settings with this
+/// exact colour are moved to the new blue default when the alert is shown.
+const TAMPER_ALERT_OLD_COLOR: [u8; 3] = [185, 28, 65];
 
 /// Seconds left on the manual-check cooldown, or `None` when a check is allowed.
 fn cooldown_left(checked_at: Option<Instant>, now: Instant) -> Option<u64> {
@@ -562,6 +568,23 @@ impl AlarmStyle {
             message: "Fully charged. You can unplug now.".to_string(),
             spoken_message: "Battery fully charged, you can unplug now. Battery at {percent} percent.".to_string(),
             color: [22, 163, 74],
+        }
+    }
+    fn tamper() -> Self {
+        Self {
+            output: Output::Both,
+            separate_window: true,
+            style: Style::Fullscreen,
+            corner: Corner::BottomRight,
+            sound_path: None,
+            volume: 0.6,
+            ramp: true,
+            repeat_times: 3,
+            dismiss_only: false,
+            voice: true,
+            message: "A Titanium Guard file was changed or damaged.".to_string(),
+            spoken_message: "A Titanium Guard file was changed or damaged.".to_string(),
+            color: TAMPER_ALERT_COLOR,
         }
     }
 }
@@ -1228,6 +1251,8 @@ struct Settings {
     warning: AlarmStyle,
     critical: AlarmStyle,
     full: AlarmStyle,
+    /// Look, window style and sound of the security (tamper) warning.
+    tamper: AlarmStyle,
     reminders: Vec<Reminder>,
     /// Shut the PC down 60 seconds after the user clicks OK on the bedtime
     /// reminder. Off by default and only switched on after the user confirms it
@@ -1314,6 +1339,14 @@ struct Settings {
     /// Add a Windows logon task that restarts PowerGuard if it is closed, so
     /// an alarm cannot be missed. Stopping the task needs administrator rights.
     tamper_protection: bool,
+    /// Show the security alert and play its sound when a Guard file is changed
+    /// or damaged, the manager refuses a request, or the protection task goes.
+    tamper_alarm: bool,
+    /// Best effort: close a program that Guard identifies as trying to tamper
+    /// with Titanium, such as an untrusted caller on the manager pipe.
+    tamper_terminate_threat: bool,
+    /// Minutes between full file and folder integrity checks (1-1440).
+    tamper_check_minutes: u32,
     /// The version that last ran, so a replaced exe can refresh its icon.
     last_version: String,
     /// How long log files are kept, in hours (1-8760).
@@ -1346,8 +1379,8 @@ struct Settings {
     update_dev_beta: bool,
     /// Install beta dev bug fixes automatically when dev beta updates are on.
     update_dev_beta_fixes: bool,
-    /// GitHub repository for updates, as owner/repo or a full GitHub link.
-    /// Empty uses the repository built into the app.
+    /// Dev beta repository typed in Settings, as owner/repo or a full GitHub
+    /// link. It is used only for Install beta dev updates, with a token.
     update_repo: String,
     /// The GitHub token typed by the user. Never hardcoded, never logged.
     github_token: String,
@@ -1426,6 +1459,7 @@ impl Default for Settings {
             warning: AlarmStyle::warning(),
             critical: AlarmStyle::critical(),
             full: AlarmStyle::full(),
+            tamper: AlarmStyle::tamper(),
             reminders: vec![Reminder::bedtime()],
             bedtime_shutdown: false,
             snooze_choices: vec![5],
@@ -1470,6 +1504,9 @@ impl Default for Settings {
             offline_mode: false,
             elevated_alerts: false,
             tamper_protection: false,
+            tamper_alarm: true,
+            tamper_terminate_threat: false,
+            tamper_check_minutes: 15,
             last_version: String::new(),
             log_keep_hours: 48,
             run_remote_message: true,
@@ -1967,18 +2004,14 @@ fn migrate_legacy_folder(source: &Path, target: &Path, current: &Path) -> Result
     let _ = crate::payload::write_all(target);
     let suite_exe = target.join(brand::EXE);
 
-    // Shortcuts: the new suite name, plus removal of the old PowerGuard links.
-    let mut links = vec![brand::roaming()
-        .join(r"Microsoft\Windows\Start Menu\Programs")
-        .join(format!("{}.lnk", brand::NAME))];
-    if let Some(base) = std::env::var_os("ProgramData") {
-        if is_elevated() {
-            links.push(
-                PathBuf::from(base)
-                    .join(r"Microsoft\Windows\Start Menu\Programs")
-                    .join(format!("{}.lnk", brand::NAME)),
-            );
-        }
+    // Shortcuts: the new suite name in the Titanium Apps Start menu folder,
+    // plus removal of the old PowerGuard links.
+    let mut links = Vec::new();
+    if let Some(lnk) = crate::shell::user_start_menu_shortcut() {
+        links.push(lnk);
+    }
+    if is_elevated() {
+        links.push(crate::shell::start_menu_shortcut());
     }
     if let Some(desktop) = dirs::desktop_dir() {
         links.push(desktop.join(format!("{}.lnk", brand::NAME)));
@@ -2458,6 +2491,27 @@ fn run_wait(program: &str, args: &[&str]) -> bool {
 
 fn guard_task_exists() -> bool {
     run_wait("schtasks.exe", &["/query", "/tn", GUARD_TASK])
+}
+
+/// True only when the protection task still starts the installed Guard with
+/// `--guard`. A changed task is treated as tampering.
+fn guard_task_intact() -> bool {
+    use std::os::windows::process::CommandExt;
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let out = std::process::Command::new(system32_tool("schtasks.exe"))
+        .args(["/query", "/tn", GUARD_TASK, "/xml"])
+        .creation_flags(0x0800_0000)
+        .output();
+    let Ok(out) = out else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let xml = String::from_utf8_lossy(&out.stdout);
+    xml.contains("--guard") && xml.contains(&exe.display().to_string())
 }
 
 /// Install (or refresh) the logon task and make sure a guard is watching.
@@ -5194,6 +5248,7 @@ enum AlertKind {
     FastDrain,
     Reminder,
     Update,
+    Tamper,
 }
 
 impl AlertKind {
@@ -5207,6 +5262,7 @@ impl AlertKind {
             AlertKind::FastDrain => "Battery draining fast",
             AlertKind::Reminder => "Reminder",
             AlertKind::Update => "Update available",
+            AlertKind::Tamper => "Security warning",
         }
     }
     fn is_notice(self) -> bool {
@@ -5235,6 +5291,7 @@ enum EventKind {
     Reminder,
     Focus,
     Update,
+    Tamper,
 }
 
 impl EventKind {
@@ -5253,6 +5310,7 @@ impl EventKind {
             EventKind::Reminder => "Reminder",
             EventKind::Focus => "Focus session",
             EventKind::Update => "Update",
+            EventKind::Tamper => "Security warning",
         }
     }
     fn color(self) -> Color32 {
@@ -5268,6 +5326,7 @@ impl EventKind {
             EventKind::Focus => Color32::from_rgb(96, 165, 250),
             EventKind::Snoozed | EventKind::Test => Color32::GRAY,
             EventKind::Update => accent(),
+            EventKind::Tamper => Color32::from_rgb(248, 113, 113),
         }
     }
 }
@@ -5282,6 +5341,7 @@ fn event_kind(k: AlertKind) -> EventKind {
         AlertKind::FastDrain => EventKind::FastDrain,
         AlertKind::Reminder => EventKind::Reminder,
         AlertKind::Update => EventKind::Update,
+        AlertKind::Tamper => EventKind::Tamper,
     }
 }
 
@@ -5775,6 +5835,14 @@ struct Alert {
     separate: bool,
 }
 
+/// The program that Guard identified as the source of a security alert.
+#[derive(Clone)]
+struct ThreatInfo {
+    pid: u32,
+    start: Option<u64>,
+    image: Option<PathBuf>,
+}
+
 #[derive(Clone)]
 struct ReminderRun {
     title: String,
@@ -5840,6 +5908,15 @@ struct State {
     power: Option<PowerInfo>,
     alert: Option<Alert>,
     message: Option<Arc<MessageRun>>,
+    /// A security message waiting for the alert window to be free.
+    tamper_wanted: Option<String>,
+    /// The message and detail for the current security alert.
+    tamper_note: Option<String>,
+    /// The program that Guard identified as the source of the current security
+    /// alert, when there is one. Used by the alert action buttons.
+    threat: Option<ThreatInfo>,
+    /// Result of the last Terminate or Quarantine button.
+    threat_status: String,
     /// Set when the user closes the alert: it slides out, then goes.
     closing: Option<Instant>,
     snooze: Option<(AlertKind, Instant)>,
@@ -6274,6 +6351,67 @@ impl Shared {
         self.state.lock().unwrap().test_requested = Some(kind);
         wake_monitor();
     }
+    /// Queue the security alert. The monitor checks the setting and shows it
+    /// with the real alert window and sound.
+    fn request_tamper_alert(&self, message: String) {
+        self.request_tamper_alert_with_threat(message, None);
+    }
+    /// The same, with the offending process when Guard identified one.
+    fn request_tamper_alert_with_threat(&self, message: String, threat: Option<ThreatInfo>) {
+        {
+            let mut st = self.state.lock().unwrap();
+            if st.tamper_wanted.is_none() {
+                st.tamper_wanted = Some(message);
+                st.threat = threat;
+                st.threat_status.clear();
+            }
+        }
+        wake_monitor();
+    }
+    /// Try to close the program identified for the current security alert.
+    fn terminate_known_threat(&self) -> String {
+        let threat = self.state.lock().unwrap().threat.clone();
+        let msg = match threat {
+            Some(t) => {
+                let name = t
+                    .image
+                    .as_ref()
+                    .and_then(|p| p.file_name())
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| format!("process {}", t.pid));
+                if try_terminate_threat(t.pid, t.start) {
+                    format!("Closed {name}. You can now press Quarantine program.")
+                } else {
+                    format!("Windows did not let Guard close {name}. It may have exited, or be protected or run with higher rights.")
+                }
+            }
+            None => "No tampering program was identified for this alert.".to_string(),
+        };
+        debug_log(format!("security: terminate threat: {msg}"));
+        self.state.lock().unwrap().threat_status = msg.clone();
+        wake_monitor();
+        msg
+    }
+    /// Move the identified program file into the quarantine folder and try to
+    /// close it first. Best effort: Windows may refuse to move a protected file.
+    fn quarantine_known_threat(&self) -> String {
+        let threat = self.state.lock().unwrap().threat.clone();
+        let msg = match threat {
+            Some(t) => match quarantine_threat(&t) {
+                Ok(text) => {
+                    let mut st = self.state.lock().unwrap();
+                    st.threat = None;
+                    text
+                }
+                Err(e) => format!("Could not quarantine the program: {e}"),
+            },
+            None => "No tampering program was identified for this alert.".to_string(),
+        };
+        debug_log(format!("security: quarantine threat: {msg}"));
+        self.state.lock().unwrap().threat_status = msg.clone();
+        wake_monitor();
+        msg
+    }
     fn pause(&self, secs: Option<u64>) {
         let d = secs.unwrap_or(60 * 60 * 24 * 365);
         self.state.lock().unwrap().paused_until = Some(Instant::now() + Duration::from_secs(d));
@@ -6324,7 +6462,50 @@ fn cfg_for(s: &Settings, kind: AlertKind) -> AlarmStyle {
             };
             c
         }
+        AlertKind::Tamper => {
+            let mut c = s.tamper.clone();
+            if c.color == TAMPER_ALERT_OLD_COLOR {
+                c.color = TAMPER_ALERT_COLOR;
+            }
+            c
+        }
     }
+}
+
+/// The detail line under the "Security warning" headline.
+fn tamper_detail(note: Option<&str>, fallback: &str) -> String {
+    note.map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| fallback.trim().to_string())
+}
+
+/// Speak the same headline and detail that the security warning shows. Drop a
+/// repeated "warning" and the headline itself so the voice never says it twice.
+fn tamper_spoken(headline: &str, detail: &str) -> String {
+    let headline = headline.trim();
+    let detail = detail.trim();
+    if detail.is_empty() {
+        return headline.to_string();
+    }
+    let head_lower = headline.to_ascii_lowercase();
+    let lower = detail.to_ascii_lowercase();
+    if lower == head_lower
+        || lower.starts_with(&format!("{head_lower}."))
+        || lower.starts_with(&format!("{head_lower}!"))
+    {
+        return detail.to_string();
+    }
+    let mut body = detail;
+    if lower.starts_with("warning") {
+        let rest = body["warning".len()..]
+            .trim_start_matches(|c: char| c == '.' || c == ',' || c == ':' || c == '!' || c.is_whitespace());
+        if !rest.is_empty() {
+            body = rest;
+        }
+    }
+    let head = headline.trim_end_matches(|c| c == '.' || c == '!');
+    format!("{head}. {body}")
 }
 
 // ═════════════════════════ Windows bits ═════════════════════════
@@ -7446,12 +7627,18 @@ fn clean_update_leftovers() {
 /// and restore every file from the copies inside the exe, naming each one in
 /// the log so a repair is never a silent guess.
 ///
-/// Returns a line for the Updates page and whether the folder is complete.
-fn repair_install_layout() -> (String, bool) {
+/// Returns a line for the Updates page, whether the folder is complete, and a
+/// security message when any shipped file was changed or missing.
+fn repair_install_layout() -> (String, bool, Option<String>) {
     let dir = brand::exe_dir();
     if dir.as_os_str().is_empty() {
-        return ("Cannot find the folder this copy runs from.".to_string(), false);
+        return (
+            "Cannot find the folder this copy runs from.".to_string(),
+            false,
+            None,
+        );
     }
+    let before = crate::payload::integrity_check(&dir);
     for folder in ["assets", "fonts"] {
         let path = dir.join(folder);
         if !path.is_dir() && fs::create_dir_all(&path).is_ok() {
@@ -7490,8 +7677,36 @@ fn repair_install_layout() -> (String, bool) {
             report.failed.len()
         ));
     }
+    let after = crate::payload::integrity_check(&dir);
+    let mut detail: Vec<String> = Vec::new();
+    if !before.clean() {
+        detail.push(before.describe());
+    }
+    if !report.restored.is_empty() {
+        detail.push(format!(
+            "Restored {} changed or missing file{}.",
+            report.restored.len(),
+            if report.restored.len() == 1 { "" } else { "s" }
+        ));
+    }
+    if !report.failed.is_empty() {
+        detail.push(format!(
+            "{} file{} could not be restored.",
+            report.failed.len(),
+            if report.failed.len() == 1 { "" } else { "s" }
+        ));
+    }
+    if !after.clean() && before.clean() {
+        detail.push(after.describe());
+    }
+    let tamper = if detail.is_empty() {
+        None
+    } else {
+        debug_log(format!("security: startup check: {}", detail.join(" ")));
+        Some(detail.join(" "))
+    };
     let complete = report.healthy();
-    (health_line(&report), complete)
+    (health_line(&report), complete, tamper)
 }
 
 /// Put one folder back in step with the payload of this build: delete files an
@@ -13462,20 +13677,16 @@ fn normalize_repo(input: &str) -> Option<String> {
     Some(format!("{owner}/{name}"))
 }
 
-/// The repository typed in Settings, or the repository built into the build
-/// when the box is empty or not valid. Reports and issues use this one.
-fn update_repo(s: &Settings) -> String {
-    // Without a signing key, a repository typed in settings.json is not trusted
-    // for updates or remote commands. The build's own repository stays pinned.
-    if updates_must_be_signed() {
-        return normalize_repo(&s.update_repo).unwrap_or_else(|| UPDATE_REPO.to_string());
-    }
+/// Normal updates, reports, commands and messages use only the repository
+/// built into the build. The dev beta repository in Settings is separate and
+/// is used only by Install beta dev updates.
+fn update_repo(_s: &Settings) -> String {
     UPDATE_REPO.to_string()
 }
 
-/// Every repository an update check reads. The built-in repository is always
-/// first and always checked, even when dev beta updates point at another
-/// repository, so a dev channel can never hide the normal built-in releases.
+/// Every repository an update check reads. Normal updates always use only the
+/// built-in repository. Install beta dev updates uses only the dev repository
+/// typed in Settings and a token.
 fn update_repos(s: &Settings) -> Vec<String> {
     if s.update_dev_beta {
         // Dev beta updates use only the dev repository typed in Settings. It
@@ -13493,21 +13704,7 @@ fn update_repos(s: &Settings) -> Vec<String> {
         }
         return vec![dev];
     }
-    let mut repos = vec![UPDATE_REPO.to_string()];
-    // A custom repository is only trusted when this build has a signing key to
-    // verify its manifests. Without one, a user-edited settings.json could
-    // point updates at any repository and get arbitrary code installed.
-    if updates_must_be_signed() {
-        if let Some(custom) = normalize_repo(&s.update_repo) {
-            if !repos
-                .iter()
-                .any(|repo| repo.eq_ignore_ascii_case(&custom))
-            {
-                repos.push(custom);
-            }
-        }
-    }
-    repos
+    vec![UPDATE_REPO.to_string()]
 }
 
 /// True when this copy runs from the machine-wide Program Files install.
@@ -13560,9 +13757,10 @@ fn write_update_settings_mirror(s: &Settings) {
     if fs::create_dir_all(&dir).is_err() {
         return;
     }
+    let repos = update_repos(s);
     let value = serde_json::json!({
-        "repo": update_repo(s),
-        "repos": update_repos(s),
+        "repo": repos.first().cloned().unwrap_or_else(|| UPDATE_REPO.to_string()),
+        "repos": repos,
         "prerelease": s.update_prerelease || s.update_dev_beta,
         "dev_beta": s.update_dev_beta,
     });
@@ -13642,7 +13840,15 @@ fn run_update_check(
             format!("Repaired {repaired} missing or damaged files"),
         );
     }
+    if repaired > 0 || !failed.is_empty() {
+        debug_log(format!(
+            "repair: {repaired} restored, {} failed",
+            failed.len()
+        ));
+    }
     // The installed copy is the one people launch; keep its files in step too.
+    // Repair does not raise another security alert: the alert that sent the
+    // user here, or the file check, already reported the change.
     if let Some(note) = check_install_folder() {
         log_update(shared, note);
     }
@@ -14464,6 +14670,11 @@ fn run_update_repair(shared: &Shared, ctx: &egui::Context, s: &Settings) {
         combined.checked += report.checked;
         combined.restored.extend(report.restored.iter().cloned());
         combined.failed.extend(report.failed.iter().cloned());
+        let removed = crate::payload::remove_extra_tree(target);
+        for rel in &removed {
+            debug_log(format!("repair: removed extra {rel} in {}", target.display()));
+            extra_notes.push(format!("removed extra {rel}"));
+        }
         for folder in ["assets", "fonts"] {
             let path = target.join(folder);
             if !path.is_dir() {
@@ -14520,6 +14731,15 @@ fn run_update_repair(shared: &Shared, ctx: &egui::Context, s: &Settings) {
         let mut st = shared.state.lock().unwrap();
         st.health = health_line(&combined);
         st.health_ok = combined.healthy();
+    }
+    // Repair reports its result in the repair card and the log. It does not
+    // open another security alert, so a warning does not set off a second one.
+    if !combined.restored.is_empty() || !combined.failed.is_empty() {
+        debug_log(format!(
+            "repair: {} restored, {} failed",
+            combined.restored.len(),
+            combined.failed.len()
+        ));
     }
     for note in repair_shortcuts() {
         debug_log(format!("repair: {note}"));
@@ -15072,6 +15292,268 @@ fn level_alert_ends(kind: AlertKind, plugged: bool, desired: Option<AlertKind>) 
     plugged || (kind == AlertKind::Warning && desired == Some(AlertKind::Critical))
 }
 
+/// Periodic full integrity watch. Every chosen interval it hashes every
+/// shipped file, checks every folder and looks for unexpected files or folders
+/// in the running and installed copies.
+fn tamper_watch(shared: Arc<Shared>) {
+    let mut last = Instant::now();
+    loop {
+        let (enabled, minutes) = {
+            let s = shared.settings.lock().unwrap();
+            (s.tamper_alarm, s.tamper_check_minutes.clamp(1, 1440))
+        };
+        // tamper.exe asks for a check now by writing this small flag. It can
+        // only start a read-only check and alert, so it gives no extra power.
+        let trigger_file = brand::data_dir().join("tamper-test.flag");
+        let triggered = enabled && trigger_file.is_file();
+        if triggered {
+            let _ = fs::remove_file(&trigger_file);
+        }
+        if enabled && (triggered || last.elapsed() >= Duration::from_secs(minutes as u64 * 60)) {
+            last = Instant::now();
+            let running = brand::exe_dir();
+            let installed = brand::install_dir();
+            let mut targets: Vec<PathBuf> = Vec::new();
+            for dir in [installed, running] {
+                if !dir.as_os_str().is_empty()
+                    && dir.is_dir()
+                    && !targets.iter().any(|t| brand::same_dir(t, &dir))
+                {
+                    targets.push(dir);
+                }
+            }
+            let mut notes: Vec<String> = Vec::new();
+            for target in &targets {
+                let check = crate::payload::integrity_check(target);
+                if !check.clean() {
+                    let note = format!("{}: {}", target.display(), check.describe());
+                    debug_log(format!("security: file check: {note}"));
+                    notes.push(note);
+                }
+            }
+            if !notes.is_empty() {
+                shared.request_tamper_alert(format!(
+                    "The file check found tampering. {}",
+                    notes.join(" | ")
+                ));
+            }
+        }
+        thread::sleep(Duration::from_secs(5));
+    }
+}
+
+/// Read the process id and start time that the manager wrote after refusing an
+/// untrusted pipe caller. The start time stops a reused PID being closed later.
+fn parse_refused_pid(text: &str) -> Option<(u32, Option<u64>)> {
+    for line in text
+        .lines()
+        .filter(|l| l.contains("refused a request from an untrusted process"))
+    {
+        let Some(rest) = line.split("pid ").nth(1) else {
+            continue;
+        };
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        let Ok(pid) = digits.parse::<u32>() else {
+            continue;
+        };
+        if pid == 0 {
+            continue;
+        }
+        let start = line.split("start ").nth(1).and_then(|rest| {
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            digits.parse::<u64>().ok()
+        });
+        return Some((pid, start.filter(|v| *v > 0)));
+    }
+    None
+}
+
+/// Close the program that sent an untrusted manager request, but only when the
+/// pid still has the exact start time the manager logged and it is not one of
+/// our own installed exes. Windows can refuse; this is best effort.
+#[cfg(windows)]
+fn try_terminate_threat(pid: u32, start: Option<u64>) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows_sys::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, TerminateProcess,
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+    };
+    let Some(start) = start else {
+        return false;
+    };
+    if pid == 0 || pid == std::process::id() {
+        return false;
+    }
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE, 0, pid);
+        if handle.is_null() {
+            return false;
+        }
+        let mut created = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let mut exited = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let mut kernel = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let mut user = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let ok = GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user);
+        let actual = ((created.dwHighDateTime as u64) << 32) | created.dwLowDateTime as u64;
+        if ok == 0 || actual != start {
+            CloseHandle(handle);
+            return false;
+        }
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        if QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len) == 0 {
+            CloseHandle(handle);
+            return false;
+        }
+        let image = PathBuf::from(String::from_utf16_lossy(&buf[..len as usize]));
+        let mut ours = vec![
+            brand::machine_install_dir().join(brand::EXE),
+            brand::machine_install_dir().join(brand::MANAGER_EXE),
+        ];
+        if let Ok(me) = std::env::current_exe() {
+            ours.push(me);
+        }
+        if let Ok(image) = image.canonicalize() {
+            for path in ours {
+                if path.canonicalize().ok().as_deref() == Some(image.as_path()) {
+                    CloseHandle(handle);
+                    return false;
+                }
+            }
+        } else {
+            CloseHandle(handle);
+            return false;
+        }
+        let done = TerminateProcess(handle, 1) != 0;
+        CloseHandle(handle);
+        done
+    }
+}
+
+/// Check that the pid still has the recorded start time and is not one of our
+/// installed exes. Return its image path only when all checks pass.
+#[cfg(windows)]
+fn verified_threat_image(pid: u32, start: Option<u64>) -> Option<PathBuf> {
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows_sys::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, QueryFullProcessImageNameW,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    let start = start?;
+    if pid == 0 || pid == std::process::id() {
+        return None;
+    }
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return None;
+        }
+        let mut created = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let mut exited = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let mut kernel = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let mut user = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let ok = GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user);
+        let actual = ((created.dwHighDateTime as u64) << 32) | created.dwLowDateTime as u64;
+        if ok == 0 || actual != start {
+            CloseHandle(handle);
+            return None;
+        }
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        if QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len) == 0 {
+            CloseHandle(handle);
+            return None;
+        }
+        CloseHandle(handle);
+        let image = PathBuf::from(String::from_utf16_lossy(&buf[..len as usize]));
+        let mut ours = vec![
+            brand::machine_install_dir().join(brand::EXE),
+            brand::machine_install_dir().join(brand::MANAGER_EXE),
+        ];
+        if let Ok(me) = std::env::current_exe() {
+            ours.push(me);
+        }
+        if let Ok(real) = image.canonicalize() {
+            for path in ours {
+                if path.canonicalize().ok().as_deref() == Some(real.as_path()) {
+                    return None;
+                }
+            }
+            return Some(image);
+        }
+        None
+    }
+}
+
+#[cfg(not(windows))]
+fn verified_threat_image(_pid: u32, _start: Option<u64>) -> Option<PathBuf> {
+    None
+}
+
+/// Close the identified program if it is still running, then move its file to
+/// the quarantine folder. If the program is gone, the path checked when the
+/// alert started is used. Windows may refuse protected or locked files.
+fn quarantine_threat(threat: &ThreatInfo) -> Result<String, String> {
+    let _ = try_terminate_threat(threat.pid, threat.start);
+    std::thread::sleep(Duration::from_millis(350));
+    let image = verified_threat_image(threat.pid, threat.start)
+        .or_else(|| threat.image.clone().filter(|p| p.is_file()))
+        .ok_or_else(|| "the program file is no longer there or cannot be checked".to_string())?;
+    let name = image
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "program.exe".to_string());
+    let dir = brand::data_dir().join("quarantine");
+    fs::create_dir_all(&dir).map_err(|e| format!("cannot make {}: {e}", dir.display()))?;
+    let dest = dir.join(format!("{name}-{}-{}.quarantined", threat.pid, unix_now()));
+    if fs::rename(&image, &dest).is_ok() {
+        return Ok(format!("Quarantined {} to {}.", image.display(), dest.display()));
+    }
+    fs::copy(&image, &dest).map_err(|e| {
+        format!(
+            "Windows would not let Guard copy {} to quarantine ({e})",
+            image.display()
+        )
+    })?;
+    match fs::remove_file(&image) {
+        Ok(()) => Ok(format!("Quarantined {} to {}.", image.display(), dest.display())),
+        Err(e) => Ok(format!(
+            "Copied {} to quarantine at {}. Could not remove the original: {e}. You may need administrator rights to finish removing it.",
+            image.display(),
+            dest.display()
+        )),
+    }
+}
+
+#[cfg(not(windows))]
+fn try_terminate_threat(_pid: u32, _start: Option<u64>) -> bool {
+    false
+}
+
 fn monitor(shared: Arc<Shared>, ctx: egui::Context) {
     debug_log("monitor started");
     let mut out: Option<(OutputStream, OutputStreamHandle)> = None;
@@ -15108,6 +15590,13 @@ fn monitor(shared: Arc<Shared>, ctx: egui::Context) {
     let mut fired: HashSet<(u64, i64, bool)> = HashSet::new();
     let mut last_spoken: Option<((AlertKind, Instant), Instant)> = None;
     let mut last_message_run: Option<Arc<MessageRun>> = None;
+    let manager_log = brand::machine_data_root()
+        .join("logs")
+        .join("system-manager.log");
+    let mut manager_log_pos = Some(fs::metadata(&manager_log).map(|m| m.len()).unwrap_or(0));
+    let mut last_task_check = init;
+    let mut last_guard_task_ok: Option<bool> = None;
+    let mut last_system_task_ok: Option<bool> = None;
 
     loop {
         // The updater thread reads the message file from GitHub. Repaint as soon as a
@@ -15127,6 +15616,99 @@ fn monitor(shared: Arc<Shared>, ctx: egui::Context) {
         let now = Instant::now();
         let lt = local_time();
 
+        // The SYSTEM manager writes a line when it refuses an untrusted caller.
+        // It cannot draw in the user desktop, so the app watches its log and
+        // raises the security alert instead.
+        if let Ok(meta) = fs::metadata(&manager_log) {
+            let len = meta.len();
+            if let Some(pos) = manager_log_pos {
+                if len > pos {
+                    use std::io::{Read, Seek, SeekFrom};
+                    if let Ok(mut file) = fs::File::open(&manager_log) {
+                        if file.seek(SeekFrom::Start(pos)).is_ok() {
+                            let mut new_text = String::new();
+                            let _ = file.read_to_string(&mut new_text);
+                            let refused = new_text.contains("refused a request from an untrusted process");
+                            let mut message = if refused {
+                                Some("Another program tried to control the Titanium system manager.".to_string())
+                            } else if new_text.contains("manager stopped: this mode must run as SYSTEM") {
+                                Some("Something tried to start Titanium SYSTEM without SYSTEM rights.".to_string())
+                            } else if new_text.contains("manager stopped: it must run from the machine-wide install folder") {
+                                Some("Something tried to run the Titanium system manager from an untrusted folder.".to_string())
+                            } else if new_text.contains("update agent stopped: must run as SYSTEM from the install folder") {
+                                Some("Something tried to start the Titanium SYSTEM update agent from an unapproved place.".to_string())
+                            } else if new_text.contains("manager mode belongs to Titanium.exe") {
+                                Some("Something tried to start Guard as the Titanium system manager.".to_string())
+                            } else {
+                                None
+                            };
+                            let mut threat = None;
+                            if refused {
+                                if let Some((pid, start)) = parse_refused_pid(&new_text) {
+                                    threat = Some(ThreatInfo {
+                                        pid,
+                                        start,
+                                        image: verified_threat_image(pid, start),
+                                    });
+                                }
+                            }
+                            if refused && s.tamper_terminate_threat {
+                                if let Some(t) = &threat {
+                                    let closed = try_terminate_threat(t.pid, t.start);
+                                    debug_log(format!(
+                                        "security: force close process {} after manager refusal: {}",
+                                        t.pid,
+                                        if closed { "closed" } else { "not allowed or already gone" }
+                                    ));
+                                    if closed {
+                                        if let Some(text) = message.as_mut() {
+                                            text.push_str(" Guard closed the program that sent it.");
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(message) = message {
+                                shared.request_tamper_alert_with_threat(message, threat);
+                            }
+                        }
+                    }
+                } else if len < pos {
+                    manager_log_pos = Some(len);
+                }
+            }
+            if manager_log_pos != Some(len) {
+                manager_log_pos = Some(len);
+            }
+        }
+
+        // Check once a minute that the protection tasks are still there.
+        if is_elevated() && now.duration_since(last_task_check) >= Duration::from_secs(60) {
+            last_task_check = now;
+            if s.tamper_protection {
+                let exists = guard_task_intact();
+                if !exists && last_guard_task_ok != Some(false) {
+                    shared.request_tamper_alert(
+                        "Tamper protection was turned off or its Windows task was changed."
+                            .to_string(),
+                    );
+                }
+                last_guard_task_ok = Some(exists);
+            } else {
+                last_guard_task_ok = None;
+            }
+            if s.start_as_system {
+                let exists = system_task_installed();
+                if !exists && last_system_task_ok != Some(false) {
+                    shared.request_tamper_alert(
+                        "The Titanium system manager task was turned off or removed.".to_string(),
+                    );
+                }
+                last_system_task_ok = Some(exists);
+            } else {
+                last_system_task_ok = None;
+            }
+        }
+
         let mut say: Option<(String, f32)> = None;
         let mut hook: Option<String> = None;
         let mut event_sound: Option<bool> = None;
@@ -15137,6 +15719,7 @@ fn monitor(shared: Arc<Shared>, ctx: egui::Context) {
         let mut persist_focus: Option<Vec<FocusRecord>> = None;
         let alert_now: Option<Alert>;
         let reminder_now: Option<ReminderRun>;
+        let tamper_now: Option<String>;
 
         {
             let mut guard = shared.state.lock().unwrap();
@@ -15390,7 +15973,7 @@ fn monitor(shared: Arc<Shared>, ctx: egui::Context) {
                 let since = *missing_power_since.get_or_insert(now);
                 if now.duration_since(since) >= Duration::from_secs(60) {
                     if let Some(a) = st.alert {
-                        if !a.test && a.kind != AlertKind::Reminder {
+                        if !a.test && a.kind != AlertKind::Reminder && a.kind != AlertKind::Tamper {
                             debug_log("power: no battery reading for 60 s, so the alert is cleared");
                             st.alert = None;
                             level_hold = None;
@@ -15502,12 +16085,15 @@ fn monitor(shared: Arc<Shared>, ctx: egui::Context) {
             // ---- test alarms (work even when no battery / paused)
             if let Some(k) = st.test_requested.take() {
                 let cfg = cfg_for(&s, k);
+                if k == AlertKind::Tamper {
+                    st.tamper_note = None;
+                }
                 st.alert = Some(Alert {
                     kind: k,
                     style: cfg.style,
                     corner: cfg.corner,
-                    screen: true,
-                    sound: true,
+                    screen: cfg.output != Output::SoundOnly,
+                    sound: cfg.output != Output::ScreenOnly,
                     started: now,
                     test: true,
                     separate: cfg.separate_window,
@@ -15630,8 +16216,36 @@ fn monitor(shared: Arc<Shared>, ctx: egui::Context) {
                 st.focus_dirty = false;
                 persist_focus = Some(st.focus_history.clone());
             }
+            // ---- security alert: replaces a notice so it is never hidden behind
+            // one. A real battery alarm keeps the screen first; the security
+            // message waits until that alarm closes.
+            if s.tamper_alarm {
+                let free = st.alert.map_or(true, |a| a.kind.is_notice());
+                if free {
+                    if let Some(msg) = st.tamper_wanted.take() {
+                        let cfg = cfg_for(&s, AlertKind::Tamper);
+                        st.tamper_note = Some(msg.clone());
+                        st.alert = Some(Alert {
+                            kind: AlertKind::Tamper,
+                            style: cfg.style,
+                            corner: cfg.corner,
+                            screen: cfg.output != Output::SoundOnly,
+                            sound: cfg.output != Output::ScreenOnly,
+                            started: now,
+                            test: false,
+                            separate: cfg.separate_window,
+                        });
+                        push_event(st, EventKind::Tamper, st.power.map(|p| p.percent), msg);
+                        debug_log("security: alert shown");
+                        ctx.request_repaint();
+                    }
+                }
+            } else {
+                st.tamper_wanted = None;
+            }
             alert_now = st.alert;
             reminder_now = st.reminder.clone();
+            tamper_now = st.tamper_note.clone();
         }
 
         // ---- side effects (no locks held)
@@ -15761,11 +16375,12 @@ fn monitor(shared: Arc<Shared>, ctx: egui::Context) {
                         queue_sound(sk, &cfg.sound_path, a.kind, &shared);
                         plays += 1;
                     }
-                    // read the alert text out loud (at the start, then every 30 seconds)
+                    // Read the alert text out loud at the start, then every 30 seconds.
                     if cfg.voice && a.kind != AlertKind::Reminder {
+                        let repeat_wait = Duration::from_secs(30);
                         let due = last_spoken.map_or(true, |(k, t)| {
                             k != key
-                                || (t.elapsed() >= Duration::from_secs(30)
+                                || (t.elapsed() >= repeat_wait
                                     && !speech::is_speaking("alert"))
                         });
                         if due {
@@ -15784,6 +16399,9 @@ fn monitor(shared: Arc<Shared>, ctx: egui::Context) {
                                     "A new version of {} is available.",
                                     brand::NAME
                                 )
+                            } else if a.kind == AlertKind::Tamper {
+                                let detail = tamper_detail(tamper_now.as_deref(), &cfg.message);
+                                tamper_spoken(a.kind.headline(), &detail)
                             } else if template.contains("{percent}") {
                                 template.replace("{percent}", &percent)
                             } else if a.kind.is_level() {
@@ -15802,6 +16420,15 @@ fn monitor(shared: Arc<Shared>, ctx: egui::Context) {
                     // a sound-only reminder has no button, so it ends itself
                     if a.kind == AlertKind::Reminder && !a.screen && !a.test {
                         let finished = cfg.repeat_times > 0 && plays >= cfg.repeat_times && sk.empty();
+                        if finished || a.started.elapsed() > Duration::from_secs(60) {
+                            end_sound_only = true;
+                        }
+                    }
+                    // A sound-only security warning has no OK button, so it
+                    // ends itself after its sound and speech finish.
+                    if a.kind == AlertKind::Tamper && !a.screen {
+                        let quiet = sk.empty() && !speech::is_speaking("alert");
+                        let finished = cfg.repeat_times > 0 && plays >= cfg.repeat_times && quiet;
                         if finished || a.started.elapsed() > Duration::from_secs(60) {
                             end_sound_only = true;
                         }
@@ -16640,6 +17267,12 @@ struct Snap {
     update_bytes: Option<(u64, u64)>,
     /// Seconds left before "Check for updates now" works again.
     update_cooldown: Option<u64>,
+    /// The detail under the current security alert.
+    tamper_note: Option<String>,
+    /// The known tampering program, if any, and the last action result.
+    threat_pid: Option<u32>,
+    threat_name: String,
+    threat_status: String,
     /// One line about the installed files, from the last check.
     health: String,
     health_ok: bool,
@@ -17012,7 +17645,7 @@ impl App {
                 cc.egui_ctx.pixels_per_point() * 100.0
             ));
         }
-        let (health, health_ok) = repair_install_layout();
+        let (health, health_ok, startup_tamper) = repair_install_layout();
         debug_log(format!("health: {health}"));
         // A copy that just replaced itself starts a new version: its release
         // description is the changelog, so fetch that and show it once.
@@ -17125,6 +17758,7 @@ impl App {
         let mut state = State::default();
         state.health = health;
         state.health_ok = health_ok;
+        state.tamper_wanted = startup_tamper;
         if let Some((version, path)) = previous_build() {
             record_rollback(&version, &path);
         }
@@ -17183,6 +17817,10 @@ impl App {
         {
             let (s, c) = (shared.clone(), cc.egui_ctx.clone());
             thread::spawn(move || monitor(s, c));
+        }
+        {
+            let s = shared.clone();
+            thread::spawn(move || tamper_watch(s));
         }
         {
             let (s, c) = (shared.clone(), cc.egui_ctx.clone());
@@ -17425,6 +18063,16 @@ impl App {
             },
             update_bytes: st.update_bytes,
             update_cooldown: cooldown_left(st.update_checked_at, now),
+            tamper_note: st.tamper_note.clone(),
+            threat_pid: st.threat.as_ref().map(|t| t.pid),
+            threat_name: st
+                .threat
+                .as_ref()
+                .and_then(|t| t.image.as_ref())
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default(),
+            threat_status: st.threat_status.clone(),
             health: st.health.clone(),
             health_ok: st.health_ok,
             repair_msg: st.repair_msg.clone(),
@@ -18101,6 +18749,7 @@ impl App {
                     None => "A new version is available. Press Update now to install it."
                         .to_string(),
                 },
+                AlertKind::Tamper => tamper_detail(snap.tamper_note.as_deref(), &cfg.message),
                 _ => cfg.message.clone(),
             };
             (alert.kind.headline().to_string(), sub, cfg)
@@ -18109,6 +18758,7 @@ impl App {
         let t = ctx.input(|i| i.time) as f32;
         let pulse = if animated { (t * 3.0).sin() * 0.5 + 0.5 } else { 1.0 };
         let base = readable_alert_bg(cfg.color);
+        // A quiet, steady background. There is no flashing.
         let bg = if s.pulse && animated {
             shade(base, 0.78 + 0.22 * pulse)
         } else {
@@ -18142,8 +18792,13 @@ impl App {
         let ts = s.text_scale.clamp(0.6, 2.0);
         // How many buttons this alert shows, so the fullscreen layout can size its
         // text to fit them instead of pushing the last ones off the bottom.
+        let tamper_button_count = 2
+            + if !snap.rollbacks.is_empty() && !snap.update_busy { 1 } else { 0 }
+            + if snap.threat_pid.is_some() { 2 } else { 0 };
         let btn_rows = if alert.test {
             1
+        } else if alert.kind == AlertKind::Tamper {
+            if tamper_button_count > 3 { 2 } else { 1 }
         } else if alert.kind == AlertKind::Reminder {
             if snap.reminder.as_ref().map_or(0, |r| r.snooze_min) > 0 {
                 2
@@ -18168,7 +18823,7 @@ impl App {
                 if corner {
                     ui.label(RichText::new(&headline).size(26.0 * ts).strong().color(Color32::WHITE));
                     if !sub.is_empty() {
-                        ui.label(RichText::new(&sub).size(15.0 * ts).color(Color32::WHITE));
+                        ui.add(egui::Label::new(RichText::new(&sub).size(15.0 * ts).color(Color32::WHITE)).wrap());
                     }
                     if is_rem {
                         if let Some(r) = &snap.reminder {
@@ -18184,24 +18839,60 @@ impl App {
                             alert_battery_bar(ui, p.percent as f32);
                         }
                     }
-                    ui.add_space(6.0);
-                    ui.horizontal_wrapped(|ui| {
-                        alert_buttons(ui, alert, snap, &s, &shared, 15.0 * ts, Vec2::new(120.0 * ts, 34.0 * ts));
-                    });
+                    if alert.kind == AlertKind::Tamper && !snap.threat_status.is_empty() {
+                        ui.add_space(4.0);
+                        ui.add(egui::Label::new(RichText::new(&snap.threat_status).size(13.0 * ts).strong().color(Color32::from_rgb(255, 238, 88))).wrap());
+                    }
+                    ui.add_space(8.0);
+                    alert_buttons(ui, alert, snap, &s, &shared, 15.0 * ts, Vec2::new(120.0 * ts, 34.0 * ts));
                 } else {
-                    // Headline, message, info line, bar and hint take about 4.6
-                    // text heights, plus 0.95 per button below them.
-                    let units = 4.6 + 0.95 * btn_rows as f32;
-                    let by_height = avail.y / units;
-                    let size = ((avail.x / 11.0).min(by_height) * ts)
-                        .min(by_height)
-                        .clamp(24.0, 150.0);
+                    // Fit the text by resizing it to the room above the buttons,
+                    // so nothing scrolls and OK plus the action buttons always
+                    // stay on screen at a usable size.
+                    let btn_text = ((avail.x / 100.0).clamp(15.0, 21.0) * ts.clamp(0.9, 1.25)).clamp(14.0, 24.0);
+                    let btn_h = (btn_text * 2.4).clamp(40.0, 56.0);
+                    let btn_w = (avail.x / 9.0).clamp(108.0, 180.0);
+                    let reserved = (btn_h + 10.0) * btn_rows as f32 + 24.0;
+                    let max_text_h = (avail.y - reserved).max(40.0);
+                    let text_width = (avail.x * 0.9).max(200.0);
+                    let mut size = ((avail.x / 13.0).min(avail.y / 6.0) * ts).clamp(20.0, 96.0);
+                    loop {
+                        let width_at = (text_width / (size * 0.62)).max(1.0);
+                        let head_lines = ((headline.chars().count() as f32) / width_at).ceil().max(1.0);
+                        let sub_lines = if sub.is_empty() {
+                            0.0
+                        } else {
+                            ((sub.chars().count() as f32) / width_at).ceil().max(1.0)
+                        };
+                        let brand_room = 0.75;
+                        let status_room = if alert.kind == AlertKind::Tamper && !snap.threat_status.is_empty() { 0.8 } else { 0.0 };
+                        let extra = if is_rem { 1.2 } else { 0.0 } + status_room + brand_room;
+                        let est = size * (head_lines * 1.15 + sub_lines * 0.72 + 1.4 + extra);
+                        if est <= max_text_h || size <= 10.0 {
+                            break;
+                        }
+                        size -= 1.0;
+                    }
+                    ui.add_space(10.0);
                     ui.vertical_centered(|ui| {
-                        ui.add_space(((avail.y - size * units) / 2.0).max(4.0));
-                        ui.label(RichText::new(&headline).size(size).strong().color(Color32::WHITE));
+                        ui.set_max_width(text_width);
+                        ui.label(
+                            RichText::new(brand::NAME.to_uppercase())
+                                .size((size * 0.2).clamp(10.0, 15.0))
+                                .strong()
+                                .color(Color32::from_white_alpha(195)),
+                        );
+                        ui.add_space(4.0);
+                        let (rule, _) = ui.allocate_exact_size(
+                            Vec2::new((size * 4.2).clamp(110.0, 380.0), 2.0),
+                            egui::Sense::hover(),
+                        );
+                        ui.painter().rect_filled(rule, 1.0, Color32::from_white_alpha(90));
+                        ui.add_space(8.0);
+                        ui.add(egui::Label::new(RichText::new(&headline).size(size).strong().color(Color32::WHITE)).wrap());
                         ui.add_space(size * 0.15);
                         if !sub.is_empty() {
-                            ui.label(RichText::new(&sub).size(size * 0.6).color(Color32::WHITE));
+                            ui.add(egui::Label::new(RichText::new(&sub).size(size * 0.58).color(Color32::WHITE)).wrap());
                         }
                         if is_rem {
                             if let Some(r) = &snap.reminder {
@@ -18210,7 +18901,7 @@ impl App {
                         }
                         if !info.is_empty() {
                             ui.add_space(size * 0.2);
-                            ui.label(RichText::new(&info).size(size * 0.42).color(Color32::WHITE));
+                            ui.add(egui::Label::new(RichText::new(&info).size(size * 0.42).color(Color32::WHITE)).wrap());
                         }
                         if s.show_bar && !is_rem {
                             if let Some(p) = snap.power {
@@ -18221,8 +18912,10 @@ impl App {
                                 });
                             }
                         }
-                        ui.add_space(size * 0.5);
-                        alert_buttons(ui, alert, snap, &s, &shared, size * 0.34, Vec2::new(size * 3.4, size * 0.9));
+                        if alert.kind == AlertKind::Tamper && !snap.threat_status.is_empty() {
+                            ui.add_space(size * 0.15);
+                            ui.add(egui::Label::new(RichText::new(&snap.threat_status).size((size * 0.34).max(12.0)).strong().color(Color32::from_rgb(255, 238, 88))).wrap());
+                        }
                         if !alert.test && alert.kind.is_level() {
                             ui.add_space(size * 0.2);
                             let hint = if alert.kind == AlertKind::Full {
@@ -18232,6 +18925,24 @@ impl App {
                             };
                             ui.label(RichText::new(hint).size(size * 0.22).color(Color32::WHITE));
                         }
+                    });
+                    // Keep the buttons centred in a fixed strip at the bottom, so
+                    // the action row never jumps around with the text length.
+                    ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
+                        ui.add_space(8.0);
+                        ui.scope(|ui| {
+                            ui.set_width((avail.x * 0.94).max(200.0));
+                            alert_buttons(
+                                ui,
+                                alert,
+                                snap,
+                                &s,
+                                &shared,
+                                btn_text,
+                                Vec2::new(btn_w, btn_h),
+                            );
+                        });
+                        ui.add_space(10.0);
                     });
                 }
             });
@@ -18465,6 +19176,7 @@ impl App {
                     None => "A new version is available. Press Update now to install it."
                         .to_string(),
                 },
+                AlertKind::Tamper => tamper_detail(snap.tamper_note.as_deref(), &cfg.message),
                 _ => cfg.message.clone(),
             };
             (alert.kind.headline().to_string(), sub, cfg)
@@ -18505,8 +19217,11 @@ impl App {
             .fixed_pos(screen.min)
             .show(ctx, |ui| {
                 let (rect, _) = ui.allocate_exact_size(screen.size(), egui::Sense::hover());
-                ui.painter()
-                    .rect_filled(rect, 0.0, Color32::from_black_alpha(150));
+                ui.painter().rect_filled(
+                    rect,
+                    0.0,
+                    Color32::from_black_alpha(150),
+                );
             });
 
         egui::Area::new(egui::Id::new("alert-card"))
@@ -18533,7 +19248,7 @@ impl App {
                                 .strong()
                                 .color(Color32::from_white_alpha(185)),
                         );
-                        ui.add_space(2.0);
+                        ui.add_space(4.0);
                         ui.label(
                             RichText::new(&headline)
                                 .size(23.0 * ts)
@@ -18541,7 +19256,7 @@ impl App {
                                 .color(Color32::WHITE),
                         );
                         if !sub.is_empty() {
-                            ui.label(RichText::new(&sub).size(14.0 * ts).color(Color32::WHITE));
+                            ui.add(egui::Label::new(RichText::new(&sub).size(14.0 * ts).color(Color32::WHITE)).wrap());
                         }
                         if is_rem {
                             if let Some(r) = &snap.reminder {
@@ -18563,17 +19278,15 @@ impl App {
                             }
                         }
                         ui.add_space(12.0);
-                        ui.horizontal_wrapped(|ui| {
-                            alert_buttons(
-                                ui,
-                                alert,
-                                snap,
-                                &s,
-                                &shared,
-                                14.5 * ts,
-                                Vec2::new(120.0 * ts, 34.0 * ts),
-                            );
-                        });
+                        alert_buttons(
+                            ui,
+                            alert,
+                            snap,
+                            &s,
+                            &shared,
+                            14.5 * ts,
+                            Vec2::new(120.0 * ts, 34.0 * ts),
+                        );
                     });
             });
     }
@@ -20796,40 +21509,76 @@ fn draw_graph(ui: &mut egui::Ui, samples: &[Sample], range_secs: u64, lv: &Level
 }
 
 fn alert_buttons(ui: &mut egui::Ui, alert: Alert, snap: &Snap, s: &Settings, shared: &Arc<Shared>, text: f32, min: Vec2) {
-    let mk = |label: String| {
-        egui::Button::new(RichText::new(label).size(text).strong().color(Color32::BLACK))
-            .fill(Color32::WHITE)
-            .rounding(8.0)
-            .min_size(min)
+    #[derive(Clone)]
+    enum Act {
+        StopTest,
+        End,
+        BedtimeOk,
+        Snooze(u32),
+        UpdateNow,
+        Repair,
+        Rollback,
+        Terminate,
+        Quarantine,
+        Dismiss,
+    }
+    struct Btn {
+        label: String,
+        action: Act,
+        primary: bool,
+        tip: Option<&'static str>,
+    }
+    let mut buttons: Vec<Btn> = Vec::new();
+    let mut push = |label: String, action: Act, primary: bool, tip: Option<&'static str>| {
+        buttons.push(Btn {
+            label,
+            action,
+            primary,
+            tip,
+        });
     };
     if alert.test {
-        if ui.add(mk("Stop test".to_string())).clicked() {
-            shared.end_alert();
-        }
+        push("Stop test".to_string(), Act::StopTest, true, None);
     } else if alert.kind == AlertKind::Reminder {
         let snooze_min = snap.reminder.as_ref().map_or(0, |r| r.snooze_min);
-        if snooze_min > 0 && ui.add(mk(format!("Snooze {snooze_min} min"))).clicked() {
-            shared.snooze(snooze_min);
+        if snooze_min > 0 {
+            push(format!("Snooze {snooze_min} min"), Act::Snooze(snooze_min), true, None);
         }
-        if ui.add(mk("OK".to_string())).clicked() {
-            // A bedtime shutdown counts down from this click. Snoozing (or never
-            // acknowledging) the reminder leaves the PC alone, and the heads-up
-            // popup before it never shuts anything down.
-            let bedtime = snap.reminder.as_ref().map_or(false, |r| r.bedtime && !r.lead);
-            shared.end_alert();
-            if bedtime && s.bedtime_shutdown {
-                schedule_shutdown();
-            }
-        }
+        push("OK".to_string(), Act::BedtimeOk, true, None);
     } else if alert.kind == AlertKind::Update {
-        // The alarm names a version that is already found, so one click starts
-        // the install the Updates card would start.
-        if ui.add(mk("Update now".to_string())).clicked() {
-            shared.request_update_install();
-            shared.end_alert();
+        push("Update now".to_string(), Act::UpdateNow, true, None);
+        push("Later".to_string(), Act::End, true, None);
+    } else if alert.kind == AlertKind::Tamper {
+        push("OK".to_string(), Act::End, true, None);
+        push(
+            "Fix files".to_string(),
+            Act::Repair,
+            false,
+            Some("Restore changed or missing Guard files and remove extra files and folders."),
+        );
+        // Only show a button when its action can work. A greyed-out button is
+        // no help to the user.
+        if !snap.rollbacks.is_empty() && !snap.update_busy {
+            push(
+                "Roll back".to_string(),
+                Act::Rollback,
+                false,
+                Some("Put back the most recent earlier version of Titanium Guard."),
+            );
         }
-        if ui.add(mk("Later".to_string())).clicked() {
-            shared.end_alert();
+        if snap.threat_pid.is_some() {
+            push(
+                "Terminate program".to_string(),
+                Act::Terminate,
+                false,
+                Some("Ask Windows to close the program that caused this alert."),
+            );
+            push(
+                "Quarantine program".to_string(),
+                Act::Quarantine,
+                false,
+                Some("Close the program if it still runs, then move its file to the Guard quarantine folder."),
+            );
         }
     } else if alert.kind == AlertKind::Critical && s.critical_no_buttons {
         // No button at all, so nothing on this screen can stop the alarm. Only
@@ -20843,27 +21592,131 @@ fn alert_buttons(ui: &mut egui::Ui, alert: Alert, snap: &Snap, s: &Settings, sha
             .size(text * 0.9)
             .color(Color32::WHITE),
         );
+        return;
     } else if alert.kind.is_notice() {
-        if ui.add(mk("OK".to_string())).clicked() {
-            shared.end_alert();
-        }
+        push("OK".to_string(), Act::End, true, None);
     } else if cfg_for(s, alert.kind).dismiss_only {
         // Nothing to snooze: one button closes it, and the monitor keeps it
         // away until the battery leaves that level.
-        if ui.add(mk("Dismiss".to_string())).clicked() {
-            shared.dismiss(alert.kind);
-        }
+        push("Dismiss".to_string(), Act::Dismiss, true, None);
     } else {
         let exhausted = s.max_snoozes > 0 && snap.snoozes_used >= s.max_snoozes;
         if exhausted {
             ui.label(RichText::new("No snoozes left.").size(text).color(Color32::WHITE));
+            return;
+        }
+        for base in s.snooze_choices.iter() {
+            let mins = snooze_len(s, *base, snap.snoozes_used);
+            push(format!("Snooze {mins} min"), Act::Snooze(mins), true, None);
+        }
+    }
+    if buttons.is_empty() {
+        return;
+    }
+
+    let mk = |label: String| {
+        egui::Button::new(RichText::new(label).size(text).strong().color(Color32::BLACK))
+            .fill(Color32::WHITE)
+            .rounding(8.0)
+            .min_size(min)
+    };
+    let mk_action = |label: String| {
+        egui::Button::new(RichText::new(label).size(text).strong().color(Color32::WHITE))
+            .fill(Color32::from_white_alpha(38))
+            .stroke(Stroke::new(1.0, Color32::from_white_alpha(100)))
+            .rounding(8.0)
+            .min_size(min)
+    };
+
+    // Put the buttons in rows and centre each row in the available width.
+    let gap = 8.0;
+    let parent_w = ui.available_width().max(min.x);
+    let widths: Vec<f32> = buttons
+        .iter()
+        .map(|b| {
+            (b.label.chars().count() as f32 * text * 0.62 + 30.0)
+                .max(min.x)
+                .min(parent_w)
+        })
+        .collect();
+    let mut rows: Vec<Vec<usize>> = Vec::new();
+    let mut row: Vec<usize> = Vec::new();
+    let mut row_w = 0.0_f32;
+    for (i, w) in widths.iter().enumerate() {
+        let add = if row.is_empty() { *w } else { row_w + gap + *w };
+        if !row.is_empty() && add > parent_w {
+            rows.push(std::mem::take(&mut row));
+            row.push(i);
+            row_w = *w;
         } else {
-            for base in s.snooze_choices.iter() {
-                let mins = snooze_len(s, *base, snap.snoozes_used);
-                if ui.add(mk(format!("Snooze {mins} min"))).clicked() {
-                    shared.snooze(mins);
+            row.push(i);
+            row_w = add;
+        }
+    }
+    if !row.is_empty() {
+        rows.push(row);
+    }
+    let mut clicked: Vec<Act> = Vec::new();
+    for row in rows {
+        let total: f32 = row.iter().map(|&i| widths[i]).sum::<f32>()
+            + gap * row.len().saturating_sub(1) as f32;
+        let pad = ((parent_w - total) * 0.5).max(0.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            ui.add_space(pad);
+            for &i in &row {
+                let b = &buttons[i];
+                let button = if b.primary {
+                    mk(b.label.clone())
+                } else {
+                    mk_action(b.label.clone())
+                };
+                let resp = ui.add(button);
+                let resp = if let Some(tip) = b.tip {
+                    resp.on_hover_text(tip)
+                } else {
+                    resp
+                };
+                if resp.clicked() {
+                    clicked.push(b.action.clone());
                 }
             }
+        });
+        ui.add_space(6.0);
+    }
+    for action in clicked {
+        match action {
+            Act::StopTest => shared.end_alert(),
+            Act::End => shared.end_alert(),
+            Act::BedtimeOk => {
+                // A bedtime shutdown counts down from this click. Snoozing (or
+                // never acknowledging) the reminder leaves the PC alone.
+                let bedtime = snap.reminder.as_ref().map_or(false, |r| r.bedtime && !r.lead);
+                shared.end_alert();
+                if bedtime && s.bedtime_shutdown {
+                    schedule_shutdown();
+                }
+            }
+            Act::Snooze(mins) => shared.snooze(mins),
+            Act::UpdateNow => {
+                shared.request_update_install();
+                shared.end_alert();
+            }
+            Act::Repair => {
+                shared.request_update_repair();
+                shared.end_alert();
+            }
+            Act::Rollback => {
+                shared.request_rollback();
+                shared.end_alert();
+            }
+            Act::Terminate => {
+                shared.terminate_known_threat();
+            }
+            Act::Quarantine => {
+                shared.quarantine_known_threat();
+            }
+            Act::Dismiss => shared.dismiss(alert.kind),
         }
     }
 }
@@ -25688,12 +26541,24 @@ fn sound_card(ui: &mut egui::Ui, title: &str, a: &mut AlarmStyle, kind: AlertKin
             ui.add(egui::DragValue::new(&mut a.repeat_times).range(0..=50));
         });
         ui.checkbox(&mut a.voice, "Also speak the message out loud");
-        ui.label("Spoken message (use {percent} for the current battery level):");
-        ui.add(egui::TextEdit::multiline(&mut a.spoken_message).desired_rows(2).desired_width(f32::INFINITY));
-        ui.label(gray("Tip: commas create natural pauses in speech. Example: Low battery, battery low."));
+        if kind == AlertKind::Tamper {
+            ui.label(gray(
+                "The voice speaks the same headline and detail that the security warning shows. It does not add a second warning.",
+            ));
+        } else {
+            ui.label("Spoken message (use {percent} for the current battery level):");
+            ui.add(egui::TextEdit::multiline(&mut a.spoken_message).desired_rows(2).desired_width(f32::INFINITY));
+            ui.label(gray("Tip: commas create natural pauses in speech. Example: Low battery, battery low."));
+        }
         ui.horizontal_wrapped(|ui| {
             if ui.button("Test spoken message").clicked() {
-                speak(a.spoken_message.replace("{percent}", "50"), a.volume, voice);
+                let text = if kind == AlertKind::Tamper {
+                    let detail = tamper_detail(None, &a.message);
+                    tamper_spoken(kind.headline(), &detail)
+                } else {
+                    a.spoken_message.replace("{percent}", "50")
+                };
+                speak(text, a.volume, voice);
             }
             if ui.button("Test this alarm").clicked() {
                 shared.test(kind);
@@ -25799,6 +26664,7 @@ fn tab_sound(ui: &mut egui::Ui, s: &mut Settings, snap: &Snap, shared: &Arc<Shar
     sound_card(ui, "WARNING SOUND", &mut s.warning, AlertKind::Warning, shared, &alert_voice);
     sound_card(ui, "CRITICAL SOUND", &mut s.critical, AlertKind::Critical, shared, &alert_voice);
     sound_card(ui, "FULLY-CHARGED SOUND", &mut s.full, AlertKind::Full, shared, &alert_voice);
+    sound_card(ui, "SECURITY (TAMPER) SOUND", &mut s.tamper, AlertKind::Tamper, shared, &alert_voice);
     card(ui, "CHARGER SOUNDS", |ui| {
         ui.checkbox(&mut s.plug_sound_on, "Play a sound when the charger is plugged in");
         if s.plug_sound_on {
@@ -25884,21 +26750,32 @@ fn look_card(
         ui.label(gray(
             "The app stays open behind it, and the alert opens in the corner, large window or whole screen chosen above, the same as when the app is in the tray.",
         ));
-        ui.checkbox(
-            &mut a.dismiss_only,
-            "Only a Dismiss button (no snooze)",
-        );
-        ui.label(gray(
-            "The alert closes with one click and stays away until the battery leaves that level again.",
-        ));
+        if kind != AlertKind::Tamper {
+            ui.checkbox(
+                &mut a.dismiss_only,
+                "Only a Dismiss button (no snooze)",
+            );
+            ui.label(gray(
+                "The alert closes with one click and stays away until the battery leaves that level again.",
+            ));
+        }
         ui.horizontal(|ui| {
             ui.label("Popup position (corner style):");
             corner_combo(ui, &format!("{id}_corner"), &mut a.corner);
         });
         ui.horizontal(|ui| {
-            ui.label("Message:");
+            ui.label(if kind == AlertKind::Tamper {
+                "Fallback message:"
+            } else {
+                "Message:"
+            });
             ui.text_edit_singleline(&mut a.message);
         });
+        if kind == AlertKind::Tamper {
+            ui.label(gray(
+                "A real security warning shows what happened. This message is the fallback when no details are available. The spoken words use the same text that is shown.",
+            ));
+        }
         ui.horizontal(|ui| {
             ui.label("Color:");
             ui.color_edit_button_srgb(&mut a.color);
@@ -25916,6 +26793,7 @@ fn tab_look(ui: &mut egui::Ui, s: &mut Settings, shared: &Arc<Shared>) {
     look_card(ui, "WARNING ALERT", "warn", &mut s.warning, AlertKind::Warning, shared);
     look_card(ui, "CRITICAL ALERT", "crit", &mut s.critical, AlertKind::Critical, shared);
     look_card(ui, "FULLY-CHARGED ALERT", "full", &mut s.full, AlertKind::Full, shared);
+    look_card(ui, "SECURITY (TAMPER) ALERT", "tamper", &mut s.tamper, AlertKind::Tamper, shared);
     card(ui, "POPUP & TEXT LOOK", |ui| {
         ui.label("Corner popup size:");
         ui.add(egui::Slider::new(&mut s.popup_scale, 0.6..=2.0).custom_formatter(|v, _| format!("{:.0}%", v * 100.0)));
@@ -26750,18 +27628,6 @@ fn tab_system(
             ui.label(gray(
                 "A beta dev bug fix is a newer beta or dev release in that repository. It installs without a notice or a window when this is on. It does not need the normal automatic install switch.",
             ));
-        } else {
-            ui.horizontal_wrapped(|ui| {
-                ui.label("Custom repository:");
-                ui.add(
-                    egui::TextEdit::singleline(&mut s.update_repo)
-                        .desired_width(300.0)
-                        .hint_text(format!("owner/repo  (default: {UPDATE_REPO})")),
-                );
-            });
-            ui.label(gray(
-                "Optional. A custom repository is only checked with normal releases when this build has a signing key.",
-            ));
         }
         ui.checkbox(&mut s.silent_fix_updates, "Install a fix without a notice or a window");
         if s.silent_fix_updates {
@@ -27567,6 +28433,36 @@ fn tab_system(
             "Adds a Windows logon task that starts {} again a few seconds after it is closed, so an alarm cannot be missed. Stopping the task needs administrator rights, and the uninstaller removes it too.",
             brand::NAME
         )));
+        ui.checkbox(
+            &mut s.tamper_alarm,
+            "Show a big security alert and play a sound when Guard files or folders are changed",
+        );
+        ui.label(gray(
+            "Also warns when another program tries to control the Titanium system manager, start SYSTEM mode, or change a protection task.",
+        ));
+        ui.add_space(4.0);
+        ui.checkbox(
+            &mut s.tamper_terminate_threat,
+            "Try to force close a program that tampers with Titanium",
+        );
+        ui.label(gray(
+            "When Guard can identify the program, such as an untrusted program that contacts the Titanium system manager, it asks Windows to close it. Windows may refuse for protected or higher-rights programs. This is best effort and off by default.",
+        ));
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Check files every");
+            ui.add(
+                egui::DragValue::new(&mut s.tamper_check_minutes)
+                    .range(1..=1440)
+                    .speed(1.0)
+                    .suffix(" min"),
+            );
+        });
+        ui.label(gray(
+            "Each check hashes every shipped file with SHA-256 and checks the file names, folders and folder structure.",
+        ));
+        if ui.button("Test security warning").clicked() {
+            shared.test(AlertKind::Tamper);
+        }
         if s.tamper_protection {
             if admin {
                 ui.label(gray(if guard_task_exists() {
@@ -28639,14 +29535,11 @@ mod update_tests {
         assert!(update_repos(&s).is_empty());
         s.update_repo = UPDATE_REPO.to_string();
         assert!(update_repos(&s).is_empty());
-        // Normal updates keep the built-in repository first.
+        // Normal updates use only the built-in repository, even when the dev
+        // beta repository box still has a value.
         s.update_dev_beta = false;
         s.update_repo = "owner/custom".to_string();
-        let repos = update_repos(&s);
-        assert_eq!(repos[0], UPDATE_REPO);
-        if updates_must_be_signed() {
-            assert!(repos.iter().any(|r| r == "owner/custom"));
-        }
+        assert_eq!(update_repos(&s), vec![UPDATE_REPO.to_string()]);
     }
 
     #[test]
@@ -29868,8 +30761,96 @@ mod alert_level_tests {
     }
 
     #[test]
+    fn tamper_alert_can_be_customized_and_speaks_shown_text() {
+        let mut s = Settings::default();
+        assert!(s.tamper.style == Style::Fullscreen);
+        assert_eq!(s.tamper.color, TAMPER_ALERT_COLOR);
+        assert!(s.tamper.voice);
+        assert_eq!(
+            tamper_detail(None, &s.tamper.message),
+            "A Titanium Guard file was changed or damaged."
+        );
+        assert_eq!(
+            tamper_spoken(AlertKind::Tamper.headline(), &tamper_detail(None, &s.tamper.message)),
+            "Security warning. A Titanium Guard file was changed or damaged."
+        );
+        let note = "The installed files changed: changed file assets/example.json";
+        assert_eq!(
+            tamper_spoken(AlertKind::Tamper.headline(), note),
+            format!("Security warning. {note}")
+        );
+        assert_eq!(
+            tamper_spoken("Security warning", "Warning. Something changed."),
+            "Security warning. Something changed."
+        );
+        assert_eq!(
+            tamper_spoken("Security warning", "Security warning. Something changed."),
+            "Security warning. Something changed."
+        );
+
+        s.tamper.style = Style::Corner;
+        s.tamper.output = Output::ScreenOnly;
+        s.tamper.corner = Corner::TopLeft;
+        s.tamper.message = "A file changed.".to_string();
+        let c = cfg_for(&s, AlertKind::Tamper);
+        assert!(c.style == Style::Corner);
+        assert!(c.output == Output::ScreenOnly);
+        assert!(c.corner == Corner::TopLeft);
+        assert_eq!(c.message, "A file changed.");
+    }
+
+    #[test]
+    fn tamper_alert_is_blue_by_default_and_keeps_style() {
+        let mut s = Settings::default();
+        assert_eq!(s.tamper.color, TAMPER_ALERT_COLOR);
+        assert!(!s.tamper_terminate_threat);
+
+        s.tamper.style = Style::Corner;
+        s.tamper.output = Output::ScreenOnly;
+        s.tamper.voice = false;
+        s.tamper.repeat_times = 2;
+        s.tamper.volume = 0.2;
+        let c = cfg_for(&s, AlertKind::Tamper);
+        assert!(c.style == Style::Corner);
+        assert!(c.output == Output::ScreenOnly);
+        assert_eq!(c.color, TAMPER_ALERT_COLOR);
+        assert!(!c.voice);
+        assert!(c.repeat_times == 2);
+        assert!((c.volume - 0.2).abs() < 0.001);
+
+        // Saved settings with the old default red move to the new blue default.
+        let mut old = s.clone();
+        old.tamper.color = TAMPER_ALERT_OLD_COLOR;
+        assert_eq!(cfg_for(&old, AlertKind::Tamper).color, TAMPER_ALERT_COLOR);
+        // A custom colour is kept.
+        let mut custom = s.clone();
+        custom.tamper.color = [1, 2, 3];
+        assert_eq!(cfg_for(&custom, AlertKind::Tamper).color, [1, 2, 3]);
+    }
+
+    #[test]
+    fn refused_pid_is_read_with_its_start_time() {
+        let line = "manager: refused a request from an untrusted process (pid 4321, start 133800000000000000)";
+        assert_eq!(
+            parse_refused_pid(line),
+            Some((4321, Some(133800000000000000)))
+        );
+        assert_eq!(
+            parse_refused_pid("manager: refused a request from an untrusted process (pid 99)"),
+            Some((99, None))
+        );
+        assert_eq!(parse_refused_pid("manager started"), None);
+    }
+
+    #[test]
     fn alert_colours_keep_white_text_readable() {
-        for c in [[217, 119, 6], [200, 16, 16], [22, 163, 74], UPDATE_ALERT_COLOR] {
+        for c in [
+            [217, 119, 6],
+            [200, 16, 16],
+            [22, 163, 74],
+            UPDATE_ALERT_COLOR,
+            TAMPER_ALERT_COLOR,
+        ] {
             let bg = readable_alert_bg(c);
             assert!(
                 contrast_ratio(bg, [255, 255, 255]) >= 4.5,
