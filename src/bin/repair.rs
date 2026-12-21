@@ -17,6 +17,9 @@ mod payload;
 #[path = "../shell.rs"]
 mod shell;
 
+#[path = "../setup_shared.rs"]
+mod setup_shared;
+
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -586,6 +589,10 @@ fn run_repair(args: &[String], target: &Path) -> i32 {
         return 1;
     }
 
+    if is_elevated() && brand::same_dir(target, &brand::machine_install_dir()) {
+        log_line(real, "Fixing install folder permissions...");
+        setup_shared::lock_down_folder(target);
+    }
     let explicit_source = arg_value(args, "--source").map(PathBuf::from);
     let source = match explicit_source {
         Some(dir) => absolute_path(&dir),

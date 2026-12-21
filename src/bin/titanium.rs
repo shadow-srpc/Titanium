@@ -157,21 +157,32 @@ fn manager_log(line: &str) {
 fn manager_lock_down(root: &Path) {
     let _ = fs::create_dir_all(root);
     let icacls = manager_system32("icacls.exe");
-    let _ = Command::new(&icacls)
+    let takeown = manager_system32("takeown.exe");
+    let reset_ok = Command::new(&icacls)
         .arg(root)
         .args(["/reset", "/T", "/C"])
-        .output();
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !reset_ok {
+        let _ = Command::new(&takeown)
+            .arg("/F")
+            .arg(root)
+            .args(["/R", "/A", "/D", "Y"])
+            .output();
+        let _ = Command::new(&icacls)
+            .arg(root)
+            .args(["/reset", "/T", "/C"])
+            .output();
+    }
+    // Keep the inheritance removal on the root only, so files still inherit
+    // the fixed ACEs instead of ending up with an empty permission list.
     let _ = Command::new(&icacls)
         .arg(root)
-        .args([
-            "/inheritance:r",
-            "/grant:r",
-            "*S-1-5-18:(OI)(CI)F",
-            "*S-1-5-32-544:(OI)(CI)F",
-            "*S-1-5-32-545:(OI)(CI)RX",
-            "/T",
-            "/C",
-        ])
+        .args(["/inheritance:r", "/grant:r"])
+        .arg("*S-1-5-18:(OI)(CI)F")
+        .arg("*S-1-5-32-544:(OI)(CI)F")
+        .arg("*S-1-5-32-545:(OI)(CI)RX")
         .output();
 }
 

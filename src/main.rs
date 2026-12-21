@@ -7458,6 +7458,15 @@ fn repair_install_layout() -> (String, bool) {
             debug_log(format!("layout: created {}", path.display()));
         }
     }
+    // Repair files a bad folder lock left with an empty ACL, when this process
+    // already has administrator rights. A non-elevated start cannot fix them.
+    if is_elevated()
+        && brand::same_dir(&dir, &brand::machine_install_dir())
+        && !crate::payload::damaged(&dir).is_empty()
+    {
+        debug_log("repair: fixing protected folder permissions");
+        crate::setup_shared::lock_down_folder(&dir);
+    }
     // Mirror the shipped payload: files the previous build installed but this
     // build no longer ships are removed, and the current list is recorded for
     // the next update. Files the user added are not in the record, so they stay.
@@ -7512,6 +7521,13 @@ fn check_install_folder() -> Option<String> {
     if !dir.is_dir() {
         return None;
     }
+    if is_elevated()
+        && brand::same_dir(&dir, &brand::machine_install_dir())
+        && !crate::payload::damaged(&dir).is_empty()
+    {
+        debug_log("install folder: fixing protected folder permissions");
+        crate::setup_shared::lock_down_folder(&dir);
+    }
     let record = brand::data_dir().join(crate::payload::RECORD_NAME);
     let (removed, report) = sync_payload_folder(&dir, &record);
     for rel in &removed {
@@ -7545,7 +7561,19 @@ fn check_install_folder() -> Option<String> {
     ))
 }
 
+/// The short error text from a failed write, without the long path.
+fn short_reason(why: &str) -> String {
+    let text = why.rsplit(": ").next().unwrap_or(why).trim();
+    if text.is_empty() {
+        why.trim().to_string()
+    } else {
+        text.to_string()
+    }
+}
+
 /// A one-line description of a repair pass, for the Installation card.
+/// It keeps the line short even when many files failed, and gives the next
+/// step when administrator rights are needed.
 fn health_line(report: &crate::payload::Repair) -> String {
     let broken = report.restored.len() + report.failed.len();
     if broken == 0 {
@@ -7561,13 +7589,33 @@ fn health_line(report: &crate::payload::Repair) -> String {
             report.checked
         )
     } else {
-        let names: Vec<&str> = report.failed.iter().map(|(rel, _)| rel.as_str()).collect();
-        format!(
-            "{} of {} files could not be restored: {}.",
-            report.failed.len(),
-            report.checked,
-            names.join(", ")
-        )
+        let reason = short_reason(&report.failed[0].1);
+        if report.failed.len() == report.checked {
+            format!(
+                "All {} installed files could not be restored ({}). Press Repair installation and accept the administrator prompt to fix the folder permissions.",
+                report.checked, reason
+            )
+        } else {
+            let names: Vec<&str> = report
+                .failed
+                .iter()
+                .take(3)
+                .map(|(rel, _)| rel.as_str())
+                .collect();
+            let more = report.failed.len().saturating_sub(names.len());
+            let sample = if more > 0 {
+                format!("{} and {more} more", names.join(", "))
+            } else {
+                names.join(", ")
+            };
+            format!(
+                "{} of {} files could not be restored ({}): {}. Press Repair installation and accept the administrator prompt to try again.",
+                report.failed.len(),
+                report.checked,
+                reason,
+                sample
+            )
+        }
     }
 }
 
@@ -13675,7 +13723,7 @@ fn run_update_check(
                 && same_version(&release.tag, env!("CARGO_PKG_VERSION"))
                 && !dir.join("uninstaller.exe").exists()
             {
-                match repair_uninstaller(shared, &release) {
+                match repair_uninstaller(shared, &release, &dir) {
                     Ok(()) => log_update(shared, "Restored uninstaller.exe".to_string()),
                     Err(e) => {
                         log_update(shared, format!("Could not restore uninstaller.exe: {e}"))
@@ -14230,11 +14278,35 @@ fn run_update_install(shared: &Shared, ctx: &egui::Context, s: &Settings) {
 /// Put a fresh `uninstaller.exe` in the install folder, from the release that
 /// matches this build. The setup program doubles as the uninstaller once it is
 /// named `uninstaller.exe`.
-fn repair_uninstaller(shared: &Shared, release: &Release) -> Result<(), String> {
+fn public_release_for_repair(repo: &str, version: &str) -> Result<Release, String> {
+    let user_agent = format!("{}-repair", brand::NAME);
+    let token = github_token();
+    let feed = github_public::feed_releases(repo, &user_agent, token.as_deref())?;
+    let wanted = format!("v{}", version.trim().trim_start_matches(['v', 'V']));
+    let chosen = feed
+        .iter()
+        .find(|r| r.tag.eq_ignore_ascii_case(&wanted))
+        .or_else(|| {
+            feed.iter().find(|r| {
+                !r.prerelease
+                    && !r.tag.trim_start_matches(['v', 'V']).contains('-')
+                    && !text_marks_skipped(&r.name)
+                    && !text_marks_skipped(&r.body)
+            })
+        })
+        .map(|r| r.tag.clone())
+        .ok_or_else(|| "GitHub has no normal release to restore files from".to_string())?;
+    let public = github_public::release_for_tag(repo, &chosen, &user_agent, token.as_deref())?;
+    if text_marks_skipped(&public.name) || text_marks_skipped(&public.body) {
+        return Err(format!("Release {chosen} is marked skip."));
+    }
+    Ok(release_from_public(public))
+}
+
+fn repair_uninstaller(shared: &Shared, release: &Release, dir: &Path) -> Result<(), String> {
     let asset = release
         .uninstaller()
         .ok_or_else(|| "that release has no uninstaller or setup program to restore it from".to_string())?;
-    let dir = brand::exe_dir();
     let staging = brand::data_root().join("update");
     fs::create_dir_all(&staging)
         .map_err(|e| format!("cannot create {}: {e}", staging.display()))?;
@@ -14268,32 +14340,56 @@ fn set_lock_schedule(every_restart: bool, value: u32, unit: LockUnit) {
     guard.config.save();
 }
 
-/// Repair also makes sure the desktop shortcut exists and points at this copy.
-fn repair_desktop_shortcut() -> Option<String> {
+/// Repair also makes sure the desktop and Start menu shortcuts exist and
+/// point at the installed copy (or this copy when nothing is installed yet).
+fn repair_shortcuts() -> Vec<String> {
     #[cfg(windows)]
     {
-        let lnk = shell::desktop_shortcut()?;
         let target = if brand::installed_exe().is_file() {
             brand::installed_exe()
         } else {
             brand::exe_dir().join(brand::EXE)
         };
         if !target.is_file() {
-            return None;
+            return Vec::new();
         }
-        let existed = lnk.is_file();
-        match shell::create_shortcut(&lnk, &target) {
-            Ok(()) => Some(if existed {
-                "fixed the desktop shortcut".to_string()
-            } else {
-                "created the desktop shortcut".to_string()
-            }),
-            Err(e) => Some(format!("the desktop shortcut was not fixed ({e})")),
+        let mut notes = Vec::new();
+        let fixed = shell::repoint_shortcuts(&target);
+        if !fixed.is_empty() {
+            notes.push(format!(
+                "fixed {} existing shortcut{}",
+                fixed.len(),
+                if fixed.len() == 1 { "" } else { "s" }
+            ));
         }
+        if let Some(lnk) = shell::desktop_shortcut() {
+            if !lnk.is_file() {
+                match shell::create_shortcut(&lnk, &target) {
+                    Ok(()) => notes.push("created the desktop shortcut".to_string()),
+                    Err(e) => notes.push(format!("the desktop shortcut was not fixed ({e})")),
+                }
+            }
+        }
+        let start = if target
+            .parent()
+            .map(|dir| brand::same_dir(dir, &brand::machine_install_dir()))
+            .unwrap_or(false)
+        {
+            shell::start_menu_shortcut()
+        } else {
+            shell::user_start_menu_shortcut().unwrap_or_else(shell::start_menu_shortcut)
+        };
+        if !start.is_file() {
+            match shell::create_shortcut(&start, &target) {
+                Ok(()) => notes.push("created the Start menu shortcut".to_string()),
+                Err(e) => notes.push(format!("the Start menu shortcut was not fixed ({e})")),
+            }
+        }
+        notes
     }
     #[cfg(not(windows))]
     {
-        None
+        Vec::new()
     }
 }
 
@@ -14309,14 +14405,22 @@ fn set_repair_status(shared: &Shared, ctx: &egui::Context, msg: &str, busy: bool
 fn run_update_repair(shared: &Shared, ctx: &egui::Context, s: &Settings) {
     set_repair_status(shared, ctx, "Checking the installed files...", true);
     debug_log("repair: checking the installed files");
-    let dir = brand::exe_dir();
-    if dir.as_os_str().is_empty() {
+    let running = brand::exe_dir();
+    if running.as_os_str().is_empty() {
         set_repair_status(shared, ctx, "Cannot find the folder this copy runs from.", false);
         return;
     }
-    // Repair writes into the same folder as an update, so it needs the same
-    // rights. Ask for them once and carry on after the restart.
-    if !is_elevated() && !can_write_install(&dir) {
+    // Repair the installed copy when one exists, and the folder this copy runs
+    // from when that is different. Both are checked before asking for rights.
+    let installed = brand::install_dir();
+    let mut targets: Vec<PathBuf> = Vec::new();
+    if !installed.as_os_str().is_empty() && installed.is_dir() {
+        targets.push(installed);
+    }
+    if !targets.iter().any(|t| brand::same_dir(t, &running)) {
+        targets.push(running);
+    }
+    if !is_elevated() && targets.iter().any(|t| !can_write_install(t)) {
         set_repair_status(
             shared,
             ctx,
@@ -14336,61 +14440,90 @@ fn run_update_repair(shared: &Shared, ctx: &egui::Context, s: &Settings) {
         );
         return;
     }
-    let mut notes: Vec<String> = Vec::new();
-    if !brand::in_install_dir() {
-        notes.push(format!(
-            "this copy runs from {}, not {}",
-            dir.display(),
-            brand::install_dir().display()
-        ));
-    }
-    let report = crate::payload::repair(&dir);
-    for rel in &report.restored {
-        debug_log(format!("repair: restored {rel}"));
-    }
-    for (rel, why) in &report.failed {
-        debug_log(format!("repair: could not restore {rel}: {why}"));
-    }
-    if !report.restored.is_empty() {
-        notes.push(format!(
-            "restored {} missing or damaged file{}",
-            report.restored.len(),
-            if report.restored.len() == 1 { "" } else { "s" }
-        ));
-    }
-    if !report.failed.is_empty() {
-        notes.push(format!(
-            "{} could not be written ({})",
-            report
-                .failed
-                .iter()
-                .map(|(rel, _)| rel.as_str())
-                .collect::<Vec<&str>>()
-                .join(", "),
-            report.failed[0].1
-        ));
-    }
-    {
-        let mut st = shared.state.lock().unwrap();
-        st.health = health_line(&report);
-        st.health_ok = report.healthy();
-    }
-    if let Some(note) = repair_desktop_shortcut() {
-        debug_log(format!("repair: {note}"));
-        notes.push(note);
-    }
-    if !dir.join("uninstaller.exe").exists() {
-        if s.offline_mode {
-            notes.push("uninstaller.exe is missing, and offline mode is on".to_string());
-        } else {
-            match release_for_version(&update_repo(s), env!("CARGO_PKG_VERSION")) {
-                Ok(release) => match repair_uninstaller(shared, &release) {
-                    Ok(()) => notes.push("restored uninstaller.exe".to_string()),
-                    Err(e) => notes.push(format!("uninstaller.exe is still missing ({e})")),
-                },
-                Err(e) => notes.push(format!("uninstaller.exe is still missing ({e})")),
+    let mut combined = crate::payload::Repair {
+        checked: 0,
+        restored: Vec::new(),
+        failed: Vec::new(),
+    };
+    let mut extra_notes: Vec<String> = Vec::new();
+    for target in &targets {
+        if is_elevated() && brand::same_dir(target, &brand::machine_install_dir()) {
+            debug_log(format!(
+                "repair: fixing protected folder permissions in {}",
+                target.display()
+            ));
+            crate::setup_shared::lock_down_folder(target);
+        }
+        let report = crate::payload::repair(target);
+        for rel in &report.restored {
+            debug_log(format!("repair: restored {rel} in {}", target.display()));
+        }
+        for (rel, why) in &report.failed {
+            debug_log(format!("repair: could not restore {rel} in {}: {why}", target.display()));
+        }
+        combined.checked += report.checked;
+        combined.restored.extend(report.restored.iter().cloned());
+        combined.failed.extend(report.failed.iter().cloned());
+        for folder in ["assets", "fonts"] {
+            let path = target.join(folder);
+            if !path.is_dir() {
+                let _ = fs::create_dir_all(&path);
             }
         }
+        let real_install = brand::same_dir(target, &brand::machine_install_dir())
+            || brand::same_dir(target, &brand::user_install_dir());
+        if real_install && !target.join("uninstaller.exe").exists() {
+            if s.offline_mode {
+                extra_notes.push("uninstaller.exe is missing, and offline mode is on".to_string());
+            } else {
+                match public_release_for_repair(&update_repo(s), env!("CARGO_PKG_VERSION")) {
+                    Ok(release) => match repair_uninstaller(shared, &release, target) {
+                        Ok(()) => extra_notes.push("restored uninstaller.exe".to_string()),
+                        Err(e) => extra_notes.push(format!("uninstaller.exe is still missing ({e})")),
+                    },
+                    Err(e) => extra_notes.push(format!("uninstaller.exe is still missing ({e})")),
+                }
+            }
+        }
+    }
+    let mut notes: Vec<String> = Vec::new();
+    if !combined.restored.is_empty() {
+        notes.push(format!(
+            "restored {} missing or damaged file{}",
+            combined.restored.len(),
+            if combined.restored.len() == 1 { "" } else { "s" }
+        ));
+    }
+    if !combined.failed.is_empty() {
+        let names: Vec<&str> = combined
+            .failed
+            .iter()
+            .take(3)
+            .map(|(rel, _)| rel.as_str())
+            .collect();
+        let more = combined.failed.len().saturating_sub(names.len());
+        let sample = if more > 0 {
+            format!("{} and {more} more", names.join(", "))
+        } else {
+            names.join(", ")
+        };
+        notes.push(format!(
+            "{} of {} files could not be restored ({}): {}",
+            combined.failed.len(),
+            combined.checked,
+            short_reason(&combined.failed[0].1),
+            sample
+        ));
+    }
+    notes.extend(extra_notes);
+    {
+        let mut st = shared.state.lock().unwrap();
+        st.health = health_line(&combined);
+        st.health_ok = combined.healthy();
+    }
+    for note in repair_shortcuts() {
+        debug_log(format!("repair: {note}"));
+        notes.push(note);
     }
     let msg = if notes.is_empty() {
         format!(

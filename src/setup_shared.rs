@@ -29,6 +29,16 @@ pub fn is_per_user_install() -> bool {
     crate::brand::same_dir(&install_dir(), &crate::brand::user_install_dir())
 }
 
+fn hidden_command(program: &Path) -> Command {
+    let mut command = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    command
+}
+
 /// Lock a machine-wide folder to SYSTEM, Administrators and read-only Users.
 /// Normal accounts must never be able to replace a program that a SYSTEM
 /// manager can start.
@@ -37,26 +47,40 @@ pub fn lock_down_folder(dir: &Path) {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
     let icacls = root.join("System32").join("icacls.exe");
+    let takeown = root.join("System32").join("takeown.exe");
     // Reset first so stale explicit grants (including per-user Modify from older
-    // builds) are removed. Then set the fixed read-only ACL for normal users.
-    let mut reset = Command::new(&icacls);
-    reset.arg(dir).args(["/reset", "/T", "/C"]);
-    let mut command = Command::new(&icacls);
-    command
+    // builds) are removed and every file inherits a working ACL again.
+    let reset_ok = hidden_command(&icacls)
+        .arg(dir)
+        .args(["/reset", "/T", "/C"])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !reset_ok {
+        // A previous lock could leave a file with an empty ACL. Take ownership
+        // of the tree, then reset it so those files can be repaired.
+        let _ = hidden_command(&takeown)
+            .arg("/F")
+            .arg(dir)
+            .args(["/R", "/A", "/D", "Y"])
+            .status();
+        let _ = hidden_command(&icacls)
+            .arg(dir)
+            .args(["/reset", "/T", "/C"])
+            .status();
+    }
+    // Lock the root only. Do not combine /inheritance:r with /T: icacls
+    // removes the inherited ACEs from every file but does not add the new
+    // grants to files, which leaves the files with an empty ACL and denies
+    // access to everyone. With inheritance enabled, the root grants propagate
+    // to the files and folders after the reset above.
+    let _ = hidden_command(&icacls)
         .arg(dir)
         .args(["/inheritance:r", "/grant:r"])
         .arg("*S-1-5-18:(OI)(CI)F")
         .arg("*S-1-5-32-544:(OI)(CI)F")
         .arg("*S-1-5-32-545:(OI)(CI)RX")
-        .args(["/T", "/C"]);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        reset.creation_flags(0x0800_0000);
-        command.creation_flags(0x0800_0000);
-    }
-    let _ = reset.status();
-    let _ = command.status();
+        .status();
 }
 
 /// Protect the machine-wide manager folder. Standard accounts can read status
