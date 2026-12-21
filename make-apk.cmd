@@ -2,7 +2,7 @@
 setlocal
 cd /d "%~dp0"
 
-rem Makes the Android APK and copies it to android\PowerGuard.apk.
+rem Makes the Android APK and copies it to android\TitaniumGuard.apk.
 rem It needs a JDK 17, the Android SDK and Gradle. The script looks for the
 rem portable copies in %TEMP%\pgandroid first, then for the normal JAVA_HOME,
 rem ANDROID_HOME and a gradle on the PATH. No arguments.
@@ -51,7 +51,7 @@ set "VER="
 if defined VERRAW set "VER=%VERRAW:"=%"
 if not defined VER set "VER=debug"
 
-echo Building the PowerGuard APK, version %VER%...
+echo Building the Titanium Guard APK, version %VER%...
 echo   Java:   %JAVA_HOME%
 echo   SDK:    %ANDROID_HOME%
 echo   Gradle: %GRADLE%
@@ -72,12 +72,12 @@ if not exist "android\app\build\outputs\apk\debug\app-debug.apk" (
   exit /b 1
 )
 
-copy /y "android\app\build\outputs\apk\debug\app-debug.apk" "android\PowerGuard.apk" >nul
+copy /y "android\app\build\outputs\apk\debug\app-debug.apk" "android\TitaniumGuard.apk" >nul
 if errorlevel 1 (
   echo Could not copy the APK into the android folder.
   exit /b 1
 )
 
 echo.
-echo Ready: android\PowerGuard.apk
+echo Ready: android\TitaniumGuard.apk
 echo Copy that file to the phone to install it.

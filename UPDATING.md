@@ -206,6 +206,20 @@ Or set it in `update.json`:
 
 A critical update still uses the normal download, hash and rollback checks. The Updates card shows a **Critical** label.
 
+## Skip a release
+
+Put `[skip]` in the release notes (or release title) to make the Windows updater and the Android app ignore that release completely. They do not install it, do not show it as available, and look at the next older release instead. Other accepted wording is `[skip update]`, `[blocked]`, `[do not install]`, `skip: true`, `skip: yes`, `blocked: true`, `blocked: yes`, `do not install this update` and `skip this update`. The marker is not case-sensitive.
+
+`update.json` can also carry `"skip": true`, `"blocked": true`, `"ignore": true`, `"hold": true` or `"status": "blocked"`. When the build requires signed manifests, the `update.json` marker is only trusted after its signature checks out.
+
+To release the held build later, remove the marker from the notes and manifest. The updater then sees it again.
+
+## Repair a broken install
+
+`repair.exe` is a one-time tool for a broken install where the installed exes no longer start. Put it in the release folder beside the release exes (or pass `--source <dir>`), then run it. It restores `TitaniumGuard.exe`, `Titanium.exe`, `updater.exe`, `rollback.exe`, `uninstaller.exe` and every installed suite app exe, rewrites the embedded payload files, and points the shortcuts at the repaired exe again. It asks for administrator rights when the install is in Program Files.
+
+If no release exes sit beside it, `repair.exe` downloads the matching normal release from GitHub (skipping releases marked `[skip]`). Options: `--target <dir>` chooses the install folder, `--source <dir>` chooses the source folder, and `--no-wait` closes without waiting for Enter.
+
 ## Chained updates
 
 When a copy is behind several releases, one update installs each newer release in order inside one `updater.exe` run. From 1.0.0 with 1.5.0 and 2.0.0 published, `updater.exe` downloads and installs 1.5.0 without starting it, then downloads and installs 2.0.0, then starts 2.0.0. The intermediate version is never opened on its own.

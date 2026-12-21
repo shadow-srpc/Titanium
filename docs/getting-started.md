@@ -7,7 +7,7 @@ This tutorial installs PowerGuard and gets one test alarm working. It takes abou
 You need:
 
 - Windows 10 or Windows 11 on a laptop or tablet with a battery.
-- The PowerGuard installer, or the release file `PowerGuard.exe`.
+- The Titanium Guard installer, or the release file `TitaniumGuard.exe`.
 - Administrator rights for the installer if you install to `C:\Program Files`.
 
 PowerGuard keeps your data on this PC. It does not need an account.

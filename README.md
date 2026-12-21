@@ -47,7 +47,7 @@ update check that
 notifies the phone and opens the newest GitHub release. Features that need Windows, such as the
 tray, the installer and the browser extension, are not in it. Run
 `make-apk.cmd` in the repo root to build the APK; it lands in
-`android\PowerGuard.apk`. `android/README.md` lists every
+`android\TitaniumGuard.apk`. `android/README.md` lists every
 feature, the build steps and the phone steps.
 
 ## Folder layout
@@ -813,8 +813,8 @@ make-release.cmd
 ```
 
 That runs `cargo build --release --bins` and produces
-`target\release\PowerGuard.exe`, `PowerGuard Installer.exe` and
-`PowerGuard Uninstaller.exe`. Cargo itself names them `powerguard.exe`,
+`target\release\TitaniumGuard.exe`, `Titanium Guard Installer.exe` and
+`Titanium Guard Uninstaller.exe`. Cargo itself names them `powerguard.exe`,
 `installer.exe` and `uninstaller.exe` — a space is not allowed in a binary
 target name — so the script renames them. Installed, the app is still
 `powerguard.exe` and the helper `uninstaller.exe`, so existing shortcuts and
@@ -835,8 +835,8 @@ restores any missing payload file on first start — see
 [UPDATING.md](UPDATING.md).
 
 To publish: bump `version` in `Cargo.toml`, run `make-release.cmd`, create a
-release tagged `v<version>`, and attach `PowerGuard.exe` plus (optionally)
-`PowerGuard Installer.exe`, `PowerGuard Uninstaller.exe`, `update.json` and any
+release tagged `v<version>`, and attach `TitaniumGuard.exe` plus (optionally)
+`Titanium Guard Installer.exe`, `Titanium Guard Uninstaller.exe`, `update.json` and any
 files it references. Older builds look for `powerguard.exe` first and then fall
 back to any other `.exe` that is not an installer, so this name still reaches
 0.7.1 clients.

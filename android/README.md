@@ -338,7 +338,7 @@ A build was made on this PC with a temporary JDK 17, Android SDK 34 and
 Gradle 8.7, without Android Studio. The file is here:
 
 ```
-android/PowerGuard.apk
+android/TitaniumGuard.apk
 ```
 
 A check with `aapt2 dump badging` reads the file back as package
@@ -373,7 +373,7 @@ with a real keystore should also pin the certificate hash in the baseline.
 ## Make the APK with one command
 
 `make-apk.cmd` in the repo root builds the APK and copies it to
-`android\PowerGuard.apk`. Open it from Explorer, or run it:
+`android\TitaniumGuard.apk`. Open it from Explorer, or run it:
 
 ```
 cd C:\Users\<you>\...\batt

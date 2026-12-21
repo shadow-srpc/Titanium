@@ -28,9 +28,9 @@ make-release.cmd
 
 The script makes:
 
-- `target\release\PowerGuard.exe`
-- `target\release\PowerGuard Installer.exe`
-- `target\release\PowerGuard Uninstaller.exe`
+- `target\release\TitaniumGuard.exe`
+- `target\release\Titanium Guard Installer.exe`
+- `target\release\Titanium Guard Uninstaller.exe`
 - `target\release\updater.exe`
 - `target\release\test-updater.exe`
 
@@ -42,7 +42,7 @@ For the Android app:
 make-apk.cmd
 ```
 
-The APK lands in `android\PowerGuard.apk`.
+The APK lands in `android\TitaniumGuard.apk`.
 
 ## If the app is running
 
@@ -121,7 +121,7 @@ The short version:
 1. Bump the version in `Cargo.toml`.
 2. Run `make-release.cmd`.
 3. Create a release tagged `v<version>`.
-4. Attach `PowerGuard.exe` and `updater.exe`.
+4. Attach `TitaniumGuard.exe` and `updater.exe`.
 5. Publish the release.
 
 For beta, silent fixes, `update.json` and signing, see [UPDATING.md](../UPDATING.md).

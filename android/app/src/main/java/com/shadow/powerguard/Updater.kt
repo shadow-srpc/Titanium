@@ -185,6 +185,24 @@ object Updater {
         }
     }
 
+    /** True when release notes or the title carry the skip marker. */
+    fun skipped(text: String): Boolean {
+        val lower = text.lowercase(Locale.US)
+        val markers = listOf(
+            "[skip]",
+            "[skip update]",
+            "[blocked]",
+            "[do not install]",
+            "skip: true",
+            "skip: yes",
+            "blocked: true",
+            "blocked: yes",
+            "do not install this update",
+            "skip this update"
+        )
+        return markers.any { lower.contains(it) }
+    }
+
     private fun decodeEntities(text: String): String {
         if ('&' !in text) return text
         val out = StringBuilder(text.length)
@@ -374,6 +392,7 @@ object Updater {
     ): Release? {
         val list = feed ?: feedReleases(settings, token)
         val entry = list.firstOrNull { it.tag.equals(tag, true) }
+        if (entry != null && skipped(entry.name + "\n" + entry.notes)) return null
         val assets = expandedAssets(settings, tag, token)
         val apk = assets.firstOrNull { it.name.endsWith(".apk", true) }
         if (entry == null && apk == null) return null
@@ -398,6 +417,7 @@ object Updater {
         var newerDev = false
         for (entry in feed) {
             if (!newer(entry.tag, current)) continue
+            if (skipped(entry.name + "\n" + entry.notes)) continue
             if (entry.prerelease) newerBeta = true
             if (isDevTag(entry.tag, entry.name)) newerDev = true
         }
@@ -436,7 +456,9 @@ object Updater {
                 }
                 val latestEntry = feed.firstOrNull { it.tag.equals(tag, true) }
                 val latestIsDev = isDevTag(tag, latestEntry?.name ?: "") || latestEntry?.prerelease == true
-                if (!latestIsDev) {
+                val latestSkipped = latestEntry != null &&
+                    skipped(latestEntry.name + "\n" + latestEntry.notes)
+                if (!latestIsDev && !latestSkipped) {
                     if (!newer(tag, current)) {
                         normalChannelHints(feed, current)
                         return null
@@ -448,10 +470,12 @@ object Updater {
                     }
                     return release
                 }
-                // The normal channel never takes a dev or pre-release tag, even if its box was missed.
+                // The normal channel never takes a dev or pre-release tag, and
+                // it ignores a release marked with [skip].
                 var best: FeedRelease? = null
                 for (entry in feed) {
                     if (entry.prerelease || isDevTag(entry.tag, entry.name)) continue
+                    if (skipped(entry.name + "\n" + entry.notes)) continue
                     if (!newer(entry.tag, current)) continue
                     if (best == null || newer(entry.tag, best.tag)) best = entry
                 }
@@ -466,6 +490,7 @@ object Updater {
                 val devTag = isDevTag(release.tag, release.name)
                 if (release.prerelease && !includeBeta) continue
                 if (!includeBeta && devTag) continue
+                if (skipped(release.name + "\n" + release.notes)) continue
                 anyAllowed = true
                 if (!newer(release.tag, current)) continue
                 if (best == null || newer(release.tag, best.tag)) best = release
@@ -523,6 +548,10 @@ object Updater {
     fun downloadApk(context: Context, release: Release): File? {
         lastError = ""
         lastDownloaded = null
+        if (skipped(release.name + "\n" + release.notes)) {
+            lastError = "This release is marked skip and will not be installed."
+            return null
+        }
         if (release.apk.isBlank()) {
             lastError = "This release has no APK file."
             return null

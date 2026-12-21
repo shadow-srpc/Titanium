@@ -60,6 +60,12 @@ A release can be marked critical or emergency in its release notes with `[critic
 
 A critical update installs even when **Install updates automatically** is off and bug fixes are switched off. The Updates card shows a **Critical** label.
 
+## Ignored releases
+
+Put `[skip]` in a release's title or notes to make the updater and the Android app ignore it. The release is not offered or installed, and the next older release is used. `[skip update]`, `[blocked]`, `[do not install]`, `skip: true`, `skip: yes`, `blocked: true` and `blocked: yes` also work. In `update.json`, `"skip": true`, `"blocked": true`, `"ignore": true`, `"hold": true` or `"status": "blocked"` has the same effect when the manifest is trusted.
+
+If an installed copy has broken exes, run `repair.exe` from the release folder to restore the exes, payload files and shortcuts.
+
 ## Chained updates
 
 When your copy is behind several releases, one update installs every newer release in order inside the same updater run. For example, from 1.0.0 with 1.5.0 and 2.0.0 published, `updater.exe` installs 1.5.0 without starting it, then installs 2.0.0 and starts 2.0.0 once. The intermediate version is not opened for you and you do not need to click update again.

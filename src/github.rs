@@ -11,6 +11,28 @@ use std::sync::{Arc, Mutex, OnceLock};
 use octocrab::service::middleware::retry::{NoOpRateLimitMetrics, RetryConfig};
 use octocrab::Octocrab;
 
+/// One Tokio runtime for every octocrab client and call. `octocrab` builds a
+/// `reqwest`/`tower` stack that needs a Tokio reactor while it is built, not
+/// only while a future runs. A shared runtime also lets cached clients reuse
+/// their connection pools safely from any app thread.
+static GITHUB_RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+
+fn github_runtime() -> Result<&'static tokio::runtime::Runtime, String> {
+    if let Some(rt) = GITHUB_RUNTIME.get() {
+        return Ok(rt);
+    }
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_name("titanium-github")
+        .enable_all()
+        .build()
+        .map_err(|e| format!("cannot start the GitHub client: {e}"))?;
+    let _ = GITHUB_RUNTIME.set(rt);
+    GITHUB_RUNTIME
+        .get()
+        .ok_or_else(|| "cannot start the GitHub client".to_string())
+}
+
 #[derive(Clone, Debug)]
 pub struct Asset {
     pub id: u64,
@@ -72,6 +94,10 @@ impl GitHubClient {
                 return client.clone();
             }
         }
+        // Octocrab builds a reqwest/tower stack that needs the Tokio reactor
+        // even before the first request. Enter the shared runtime first.
+        let runtime = github_runtime().expect("GitHub runtime starts");
+        let _guard = runtime.enter();
         let mut builder = Octocrab::builder();
         if let Some(token) = &effective {
             builder = builder.personal_token(token.clone());
@@ -96,10 +122,7 @@ impl GitHubClient {
     where
         F: std::future::Future<Output = octocrab::Result<T>>,
     {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|e| format!("cannot start the GitHub client: {e}"))?;
+        let runtime = github_runtime()?;
         runtime.block_on(future).map_err(format_error)
     }
 
@@ -219,6 +242,22 @@ impl GitHubClient {
             Err(e) if e.contains(" (404)") => Ok(None),
             Err(e) => Err(e),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builds_and_runs_client_without_a_caller_runtime() {
+        // No Tokio runtime is active on this test thread. Building the client
+        // and running a future must both work through the shared runtime.
+        let client = GitHubClient::for_token(None);
+        let value = client
+            .block(async { Ok::<u8, octocrab::Error>(7) })
+            .expect("future runs on the shared runtime");
+        assert_eq!(value, 7);
     }
 }
 

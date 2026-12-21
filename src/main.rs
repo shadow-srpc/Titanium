@@ -8858,28 +8858,46 @@ fn text_marks_critical(text: &str) -> bool {
     false
 }
 
-/// Read the critical marker from a release's `update.json`, when it has one.
-/// The manifest is checked with the same signature rules as an install, so an
-/// unsigned manifest cannot force a critical install on a signed build.
-fn manifest_marks_critical(release: &Release) -> bool {
-    let Some(manifest) = release.manifest() else {
-        return false;
-    };
-    let dir = update_dir();
-    if fs::create_dir_all(&dir).is_err() {
-        return false;
+/// True when release text marks a release to be skipped. The updater ignores
+/// a release with `[skip]`, `[skip update]`, `[blocked]`, `[do not install]`,
+/// `skip: true`, `skip: yes`, `blocked: true` or `blocked: yes` in its notes,
+/// name or manifest.
+fn text_marks_skipped(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    for marker in [
+        "[skip]",
+        "[skip update]",
+        "[blocked]",
+        "[do not install]",
+        "skip: true",
+        "skip: yes",
+        "blocked: true",
+        "blocked: yes",
+        "do not install this update",
+        "skip this update",
+    ] {
+        if lower.contains(marker) {
+            return true;
+        }
     }
+    false
+}
+
+/// Read `update.json` for its markers, with the same signature rules as an
+/// install. An unsigned manifest cannot force a critical install or a skip on
+/// a signed build.
+fn read_manifest_json(release: &Release) -> Option<serde_json::Value> {
+    let manifest = release.manifest()?;
+    let dir = update_dir();
+    fs::create_dir_all(&dir).ok()?;
     let file = dir.join("critical-check.json");
     let _ = fs::remove_file(&file);
-    if download_release_file(&manifest.url, &file, None).is_err() {
-        let _ = fs::remove_file(&file);
-        return false;
-    }
-    let bytes = fs::read(&file).unwrap_or_default();
+    download_release_file(&manifest.url, &file, None).ok()?;
+    let bytes = fs::read(&file).ok()?;
     if updates_must_be_signed() {
         let Some(sig) = release.signature() else {
             let _ = fs::remove_file(&file);
-            return false;
+            return None;
         };
         let sig_file = dir.join("critical-check.sig");
         let sig_ok = download_release_file(&sig.url, &sig_file, None)
@@ -8889,14 +8907,54 @@ fn manifest_marks_critical(release: &Release) -> bool {
         let _ = fs::remove_file(&sig_file);
         if !sig_ok {
             let _ = fs::remove_file(&file);
-            return false;
+            return None;
         }
     }
-    let critical = serde_json::from_slice::<serde_json::Value>(&bytes)
-        .map(|json| manifest_is_critical(&json))
-        .unwrap_or(false);
+    let json = serde_json::from_slice::<serde_json::Value>(&bytes).ok();
     let _ = fs::remove_file(&file);
-    critical
+    json
+}
+
+fn manifest_marks_critical(release: &Release) -> bool {
+    read_manifest_json(release)
+        .map(|json| manifest_is_critical(&json))
+        .unwrap_or(false)
+}
+
+/// True when `update.json` marks this release skipped or blocked.
+fn manifest_is_skipped(json: &serde_json::Value) -> bool {
+    for key in ["skip", "skipped", "blocked", "ignore", "ignored", "hold"] {
+        if json.get(key).and_then(|v| v.as_bool()) == Some(true) {
+            return true;
+        }
+    }
+    for key in ["severity", "type", "kind", "update_type", "priority", "status"] {
+        if let Some(text) = json.get(key).and_then(|v| v.as_str()) {
+            let low = text.trim().to_ascii_lowercase();
+            if low == "skip" || low == "skipped" || low == "blocked" || low == "ignore" || low == "hold" {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn manifest_marks_skipped(release: &Release) -> bool {
+    read_manifest_json(release)
+        .map(|json| manifest_is_skipped(&json))
+        .unwrap_or(false)
+}
+
+/// True when a release must not be installed.
+fn release_is_skipped(release: &Release) -> bool {
+    text_marks_skipped(&release.name)
+        || text_marks_skipped(&release.body)
+        || manifest_marks_skipped(release)
+}
+
+/// True when the public release page or feed entry carries a skip marker.
+fn public_release_is_skipped(release: &github_public::PublicRelease) -> bool {
+    text_marks_skipped(&release.name) || text_marks_skipped(&release.body)
 }
 
 /// True when `update.json` marks this release critical or emergency.
@@ -8994,6 +9052,20 @@ fn check_github_releases(
     check_github_releases_mode(repos, include_prerelease, false)
 }
 
+fn same_version_choice(running: &str) -> ReleaseChoice {
+    ReleaseChoice {
+        target: Release {
+            tag: format!("v{running}"),
+            name: running.to_string(),
+            published: String::new(),
+            body: String::new(),
+            prerelease: false,
+            assets: Vec::new(),
+        },
+        chain: Vec::new(),
+    }
+}
+
 fn check_github_releases_mode(
     repos: &[String],
     include_prerelease: bool,
@@ -9004,20 +9076,36 @@ fn check_github_releases_mode(
     let user_agent = format!("{}-updater", brand::NAME);
     let token = github_token();
     let mut candidates: Vec<(String, String)> = Vec::new();
-    let mut latest: Vec<(String, String)> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
     let mut asked = 0usize;
     for repo in repos {
         asked += 1;
-        match github_public::tags_for_channel(repo, include_prerelease, &user_agent, token.as_deref()) {
-            Ok(tags) => {
-                if let Some(first) = tags.first() {
-                    latest.push((repo.clone(), first.clone()));
-                }
-                for tag in tags {
-                    if !include_prerelease && tag.trim_start_matches(['v', 'V']).contains('-') {
+        match github_public::feed_releases(repo, &user_agent, token.as_deref()) {
+            Ok(list) => {
+                let mut tags: Vec<String> = Vec::new();
+                for public in list {
+                    if public.draft {
                         continue;
                     }
+                    let tag = public.tag.clone();
+                    let beta_tag = tag.trim_start_matches(['v', 'V']).contains('-');
+                    if !include_prerelease && (public.prerelease || beta_tag) {
+                        continue;
+                    }
+                    // A release with a skip marker in its name or notes is
+                    // ignored completely: it never becomes the target or part
+                    // of the update chain, and the next older release is used.
+                    if public_release_is_skipped(&public) {
+                        continue;
+                    }
+                    if !tags.iter().any(|kept| kept.eq_ignore_ascii_case(&tag)) {
+                        tags.push(tag);
+                    }
+                }
+                if latest_only {
+                    tags.truncate(1);
+                }
+                for tag in tags {
                     if !candidates
                         .iter()
                         .any(|(_, kept)| kept.eq_ignore_ascii_case(&tag))
@@ -9032,19 +9120,14 @@ fn check_github_releases_mode(
     if asked > 0 && errors.len() == asked {
         return Err(errors.join(" "));
     }
-    let pool = if latest_only { &latest } else { &candidates };
-    let mut ranked: Vec<(Version, String, String)> = pool
+    let mut ranked: Vec<(Version, String, String)> = candidates
         .iter()
         .filter_map(|(repo, tag)| Version::parse(tag).map(|v| (v, repo.clone(), tag.clone())))
         .collect();
     ranked.sort_by(|a, b| a.0.cmp(&b.0));
     if ranked.is_empty() {
-        return Err(if include_prerelease {
-            "GitHub has no published release with a version tag for that repository. Publish one."
-        } else {
-            "GitHub has no normal release with a version tag for that repository. Publish a normal release."
-        }
-        .to_string());
+        // Every release on the channel was skipped or has no usable tag.
+        return Ok(same_version_choice(running));
     }
     let allowed = |v: &Version| include_prerelease || !v.is_prerelease();
     let target_entry = ranked
@@ -9054,8 +9137,7 @@ fn check_github_releases_mode(
         .cloned()
         .or_else(|| ranked.iter().rev().find(|(v, _, _)| allowed(v)).cloned());
     let Some((target_ver, target_repo, target_tag)) = target_entry else {
-        return Err("GitHub has no normal release with a version tag for that repository. Publish a normal release."
-            .to_string());
+        return Ok(same_version_choice(running));
     };
     let newer = now.as_ref().map_or(false, |n| &target_ver > n);
     if !newer {
@@ -9085,6 +9167,11 @@ fn check_github_releases_mode(
         match github_public::release_for_tag(&repo, &tag, &user_agent, token.as_deref()) {
             Ok(public) => {
                 let release = release_from_public(public);
+                // Check the fetched notes and the signed update.json too.
+                if release_is_skipped(&release) {
+                    debug_log(format!("update: skipped release {}", release.tag));
+                    continue;
+                }
                 if !releases
                     .iter()
                     .any(|kept| same_version(&kept.tag, &release.tag))
@@ -9098,11 +9185,20 @@ fn check_github_releases_mode(
             Err(_) => {}
         }
     }
-    let target = releases
+    let mut newer_releases: Vec<(Version, Release)> = releases
         .iter()
-        .find(|r| r.tag.eq_ignore_ascii_case(&target_tag))
-        .cloned()
-        .ok_or_else(|| format!("GitHub has no release details for {target_tag}."))?;
+        .filter_map(|release| {
+            Version::parse(&release.tag).map(|version| (version, release.clone()))
+        })
+        .filter(|(version, _)| {
+            allowed(version) && now.as_ref().map_or(true, |n| version > n)
+        })
+        .collect();
+    newer_releases.sort_by(|a, b| a.0.cmp(&b.0));
+    let Some((_, target)) = newer_releases.pop() else {
+        // The newer releases were all skipped. Treat it as no update.
+        return Ok(same_version_choice(running));
+    };
     let chain = if latest_only {
         Vec::new()
     } else {
@@ -28379,6 +28475,19 @@ mod update_tests {
         assert!(manifest_is_critical(&serde_json::json!({"emergency": true})));
         assert!(manifest_is_critical(&serde_json::json!({"severity": "critical"})));
         assert!(!manifest_is_critical(&serde_json::json!({"critical": false})));
+    }
+
+    #[test]
+    fn skip_markers_are_recognised() {
+        assert!(text_marks_skipped("Notes\n[skip] bad build"));
+        assert!(text_marks_skipped("[SKIP UPDATE] do not use"));
+        assert!(text_marks_skipped("skip: true"));
+        assert!(text_marks_skipped("do not install this update"));
+        assert!(!text_marks_skipped("normal bug fixes"));
+        assert!(manifest_is_skipped(&serde_json::json!({"skip": true})));
+        assert!(manifest_is_skipped(&serde_json::json!({"blocked": true})));
+        assert!(manifest_is_skipped(&serde_json::json!({"status": "blocked"})));
+        assert!(!manifest_is_skipped(&serde_json::json!({"skip": false})));
     }
 
     #[test]

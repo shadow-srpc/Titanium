@@ -53,7 +53,7 @@ The rules for battery alarms are the same as the PC app. A low alarm fires while
 The APK lands in:
 
 ```text
-android\PowerGuard.apk
+android\TitaniumGuard.apk
 ```
 
 Install it on the phone:
